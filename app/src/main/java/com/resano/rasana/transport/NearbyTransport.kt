@@ -22,6 +22,7 @@ import com.resano.rasana.core.ReceiveResult
 import com.resano.rasana.core.Safety
 import com.resano.rasana.core.SessionSettlement
 import com.resano.rasana.core.receiveToStaged
+import com.resano.rasana.engine.Staging
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -432,20 +433,14 @@ class NearbyTransport(context: Context, private val listener: Listener) {
     }
 
     /**
-     * مسیر استیج هر قلم داخل نشست: زیرپوشهٔ یکتای `id` (مثل f1, f2) تا دو قلم هم‌نام
-     * در یک سبد یا دو انتخاب با مسیر نسبی یکسان روی هم نیفتند و resume هر کدام جدا بماند.
-     * پوشه‌های میانی مسیر نسبی ساخته می‌شوند.
+     * مسیر استیج هر قلم داخل نشست — از منبع واحد Staging (همان مسیری که
+     * دفترچهٔ «در انتظار ذخیره» برای بازیابی استفاده می‌کند؛ یافتهٔ ۴).
      */
-    private fun stagingFor(sessionId: String, id: String, relativePath: String): File {
-        val safeRel = Safety.sanitizeRelativePath(relativePath)
-            ?: Safety.sanitizeDisplayName(relativePath)
-        val safeSession = sessionId.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64).ifBlank { "session" }
-        val safeId = id.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64).ifBlank { "item" }
-        val dir = File(appContext.filesDir, "staging/$safeSession/$safeId")
-        val target = File(dir, safeRel)
-        target.parentFile?.mkdirs()
-        return target
-    }
+    private fun stagingFor(sessionId: String, id: String, relativePath: String): File =
+        Staging.pathFor(appContext, sessionId, id, relativePath)
+
+    /** نشستِ پذیرفته‌شدهٔ سمت گیرنده برای endpoint — مبنای ثبت دفترچهٔ ذخیره. */
+    fun currentRecvSession(endpointId: String): String? = recvSessions[endpointId]
 
     private fun sendControl(endpointId: String, type: String, sessionId: String) {
         val msg = JSONObject().apply {

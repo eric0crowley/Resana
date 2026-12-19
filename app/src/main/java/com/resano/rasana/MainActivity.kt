@@ -142,6 +142,8 @@ import com.resano.rasana.core.PairingSession
 import com.resano.rasana.core.ReceiveResult
 import com.resano.rasana.core.Safety
 import com.resano.rasana.engine.MediaStorePublisher
+import com.resano.rasana.engine.Staging
+import com.resano.rasana.engine.StagingJournal
 import com.resano.rasana.engine.TransferService
 import com.resano.rasana.pair.QrCode
 import com.resano.rasana.pair.QrScannerView
@@ -991,6 +993,25 @@ private fun RasanaApp() {
     }
 
     fun publishReceived(meta: FileItemMeta, staged: File, openInstall: Boolean = false) {
+        // مبنای دفترچهٔ «در انتظار ذخیره» (یافتهٔ ۴): نشست گیرنده همین لحظه ثبت می‌شود
+        val recvEp = connectedId
+        val recvSess = recvEp?.let { transport.currentRecvSession(it) }
+        fun journalAwaitingSave() {
+            if (recvSess == null) return
+            StagingJournal.add(context, StagingJournal.Entry(
+                sessionId = recvSess,
+                fileId = meta.id,
+                relPath = meta.name,
+                sizeBytes = meta.sizeBytes,
+                sha256Hex = meta.sha256Hex,
+                mime = meta.mime,
+                savedAtMs = System.currentTimeMillis(),
+                stagedName = meta.name.substringAfterLast('/'),
+            ))
+        }
+        fun journalSaved() {
+            if (recvSess != null) StagingJournal.remove(context, recvSess, meta.id)
+        }
         // شمارنده‌های دیتای بازی پس از انتشار هر قلم game-data — روی Main صدا زده شود؛
         // true یعنی قلم آخر بود (مبنای به‌روزرسانی savedInfo در شاخهٔ فایل).
         fun onGameDataItemPublished(treeStr: String?, itemName: String): Boolean {
@@ -1025,6 +1046,8 @@ private fun RasanaApp() {
                             if (created) transport.ackFileSaved(ep, meta.id)
                             else transport.ackFileFailed(ep, meta.id, "publish")
                         }
+                        // ساخت پوشه شکست خورد ⇒ در دفترچه ثبت تا با بازشدن برنامه قابل ساخت باشد (یافتهٔ ۴)
+                        if (!created) journalAwaitingSave()
                         status = if (created) "پوشه ساخته شد: ${meta.name}"
                             else "ساخت پوشه ناموفق (دسترسی ذخیره‌سازی کافی نیست): ${meta.name}"
                         if (signerReviews.isEmpty() && receivingDoneFiles >= receivingTotalFiles) {
@@ -1043,6 +1066,7 @@ private fun RasanaApp() {
                 withContext(Dispatchers.Main) {
                     // ack ذخیره موفق به فرستنده (یافتهٔ ۱): فقط پس از finalize واقعی ردیف
                     connectedId?.let { transport.ackFileSaved(it, meta.id) }
+                    journalSaved() // از دفترچهٔ «در انتظار ذخیره» خارج شد (یافتهٔ ۴)
                     val isGameDataFile = meta.name.startsWith("game-data/")
                     val isBundleFile = meta.name.startsWith("app-bundle/")
                     var lastGameDataFile = false
@@ -1089,6 +1113,8 @@ private fun RasanaApp() {
                     // P0: در شکست انتشار staged حذف نمی‌شود — نسخهٔ سالم برای تلاش مجدد می‌ماند
                     // ack منفی (یافتهٔ ۱): فرستنده بداند ذخیرهٔ این قلم موفق نبود
                     connectedId?.let { transport.ackFileFailed(it, meta.id, "publish") }
+                    // ثبت در دفترچه تا بازشدن بعدی برنامه بدون اتصال قابل ذخیره باشد (یافتهٔ ۴)
+                    journalAwaitingSave()
                     status = "خطا در ذخیره فایل: ${e.message} — نسخهٔ دریافتی موقت نگه داشته شد"
                 }
             }
@@ -1295,6 +1321,22 @@ private fun RasanaApp() {
                         signerMatchesInstalled = matches,
                         packageName = pkg
                     ))
+                    // APK پشت دیالوگ بازبینی می‌ماند؛ اگر برنامه بسته شود، دفترچه نجاتش می‌دهد (یافتهٔ ۴)
+                    run {
+                        val reviewSess = connectedId?.let { transport.currentRecvSession(it) }
+                        if (reviewSess != null) {
+                            StagingJournal.add(context, StagingJournal.Entry(
+                                sessionId = reviewSess,
+                                fileId = meta.id,
+                                relPath = meta.name,
+                                sizeBytes = meta.sizeBytes,
+                                sha256Hex = meta.sha256Hex,
+                                mime = meta.mime,
+                                savedAtMs = System.currentTimeMillis(),
+                                stagedName = meta.name.substringAfterLast('/'),
+                            ))
+                        }
+                    }
                     if (receivingDoneFiles >= receivingTotalFiles) transferActive = false
                 } else {
                     publishReceived(meta, staged)
@@ -1432,6 +1474,19 @@ private fun RasanaApp() {
     LaunchedEffect(connectedId, sending, transferActive, peerVersions[connectedId ?: ""]) {
         val ep = connectedId ?: return@LaunchedEffect
         maybeSendUpdate(ep)
+    }
+
+    // ── یافتهٔ ۴: فایل‌های «در انتظار ذخیره» از بازهای قبلی برنامه ──
+    var pendingSaves by remember { mutableStateOf<List<StagingJournal.Entry>?>(null) }
+
+    // با بازشدن برنامه، فایل‌های در انتظار ذخیره بازیابی می‌شوند؛
+    // پاک‌سازی کهنگی بر اساس زمان ثبت (۷ روز) است، نه mtime پوشه.
+    LaunchedEffect(Unit) {
+        runCatching { StagingJournal.prune(appContext) }
+        val pending = StagingJournal.list(appContext).filter {
+            Staging.pathFor(appContext, it.sessionId, it.fileId, it.relPath, createDirs = false).exists()
+        }
+        if (pending.isNotEmpty()) pendingSaves = pending
     }
 
     DisposableEffect(Unit) {
@@ -1893,6 +1948,109 @@ private fun RasanaApp() {
                 TextButton(onClick = { pendingWalk = null; status = "افزودن پوشه لغو شد" }) {
                     Text("انصراف", color = Muted)
                 }
+            }
+        )
+    }
+
+    // ── یافتهٔ ۴: بازیابی ذخیره بدون اتصال به فرستنده ──
+    fun dismissPendingSave(e: StagingJournal.Entry) {
+        StagingJournal.remove(appContext, e.sessionId, e.fileId)
+        val rest = pendingSaves.orEmpty().filterNot { it.key == e.key }
+        pendingSaves = if (rest.isEmpty()) null else rest
+    }
+
+    fun savePendingSave(e: StagingJournal.Entry) {
+        val staged = Staging.pathFor(appContext, e.sessionId, e.fileId, e.relPath)
+        if (!staged.exists()) {
+            dismissPendingSave(e)
+            status = "فایل موقت دیگر وجود ندارد؛ از فهرست حذف شد"
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            try {
+                if (e.mime == DIRECTORY_MIME) {
+                    val ok = createReceivedDirectory(receiveTree, e.relPath)
+                    withContext(Dispatchers.Main) {
+                        if (ok) {
+                            runCatching { staged.delete() }
+                            dismissPendingSave(e)
+                            status = "پوشه ساخته شد: ${e.relPath}"
+                        } else {
+                            status = "ساخت پوشه ناموفق (دسترسی ذخیره‌سازی کافی نیست)"
+                        }
+                    }
+                } else {
+                    val uri = receiveTree?.let {
+                        MediaStorePublisher.publishToTree(context, staged, it, e.relPath, e.mime)
+                    } ?: MediaStorePublisher.publish(context, staged, e.relPath, e.mime)
+                    staged.delete()
+                    withContext(Dispatchers.Main) {
+                        dismissPendingSave(e)
+                        history.add(0, HistoryEntry(
+                            title = e.relPath.substringAfterLast('/'),
+                            subtitle = "ذخیره شد (تلاش مجدد) · ${formatSize(e.sizeBytes)}",
+                            outgoing = false, sizeBytes = e.sizeBytes,
+                            peerName = "—", savedUri = uri.toString()
+                        ))
+                        persistHistory()
+                        status = "ذخیره شد: ${e.relPath}"
+                    }
+                }
+            } catch (ex: Exception) {
+                withContext(Dispatchers.Main) {
+                    status = "خطا در ذخیره: ${ex.message} — فایل موقت نگه داشته شد"
+                }
+            }
+        }
+    }
+
+    fun deletePendingSave(e: StagingJournal.Entry) {
+        runCatching { Staging.pathFor(appContext, e.sessionId, e.fileId, e.relPath, createDirs = false).delete() }
+        dismissPendingSave(e)
+        status = "از فهرست در انتظار ذخیره حذف شد"
+    }
+
+    pendingSaves?.takeIf { it.isNotEmpty() }?.let { entries ->
+        AlertDialog(
+            onDismissRequest = { pendingSaves = null },
+            containerColor = Color(0xFF171E3D),
+            title = { Text("فایل‌های در انتظار ذخیره", color = OnBg, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column {
+                    Text(
+                        "${faDigits(entries.size.toString())} قلم دریافتی ذخیره نشد. بدون اتصال به گوشی مقابل می‌توانی ذخیره‌اش کنی.",
+                        color = Muted, fontSize = 12.sp
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                        items(entries) { e ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        e.stagedName, color = OnBg, fontSize = 13.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "${formatSize(e.sizeBytes)} · ${if (e.mime == DIRECTORY_MIME) "پوشهٔ خالی" else "فایل"}",
+                                        color = Muted, fontSize = 11.sp
+                                    )
+                                }
+                                TextButton(onClick = { savePendingSave(e) }) {
+                                    Text("ذخیره", color = Teal, fontWeight = FontWeight.Bold)
+                                }
+                                TextButton(onClick = { deletePendingSave(e) }) {
+                                    Text("حذف", color = Danger)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingSaves = null }) { Text("بعداً", color = Muted) }
             }
         )
     }
@@ -3946,8 +4104,11 @@ private fun RasanaApp() {
                                 o.staged.delete()
                                 withContext(Dispatchers.Main) {
                                     signerReviews.removeAt(0)
-                                    // ack ذخیره موفق (یافتهٔ ۱)
+                                    // ack ذخیره موفق (یافتهٔ ۱) + خروج از دفترچهٔ در انتظار ذخیره (یافتهٔ ۴)
                                     transport.ackFileSaved(o.endpointId, o.meta.id)
+                                    transport.currentRecvSession(o.endpointId)?.let { sess ->
+                                        StagingJournal.remove(appContext, sess, o.meta.id)
+                                    }
                                     history.add(
                                         0,
                                         HistoryEntry(
@@ -3996,6 +4157,10 @@ private fun RasanaApp() {
                     runCatching { o.staged.delete() }
                     // ack رد کاربر (یافتهٔ ۱): فرستنده بداند این قلم هرگز ذخیره نشد
                     transport.ackFileFailed(o.endpointId, o.meta.id, "reject")
+                    // از دفترچهٔ در انتظار ذخیره هم خارج شد (یافتهٔ ۴)
+                    transport.currentRecvSession(o.endpointId)?.let { sess ->
+                        StagingJournal.remove(appContext, sess, o.meta.id)
+                    }
                     signerReviews.removeAt(0)
                     if (signerReviews.isEmpty() && receivingDoneFiles >= receivingTotalFiles) {
                         transferActive = false
