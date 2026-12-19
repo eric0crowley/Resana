@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Rasana" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/rasana_bg</item>
+        <item name="android:statusBarColor">@color/rasana_bg</item>
+        <item name="android:navigationBarColor">@color/rasana_bg</item>
+        <item name="android:navigationBarDividerColor">@color/rasana_stroke</item>
+        <item name="android:colorAccent">@color/rasana_violet</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:fontFamily">@font/vazirmatn</item>
+    </style>
+</resources>
