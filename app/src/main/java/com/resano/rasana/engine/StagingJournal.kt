@@ -39,6 +39,13 @@ object StagingJournal {
 
     private fun journalFile(context: Context): File = File(context.filesDir, "staging/journal.json")
 
+    /**
+     * قفل read-modify-write: دو انتشار شکست‌خوردهٔ همزمان (IO موازی) نباید
+     * ورودِ یکدیگر را از دفترچه پاک کنند. JVM monitor قفل تجدیدپذیر است،
+     * پس فراخوانی list()/write() داخل همین قفل امن است.
+     */
+    private val lock = Any()
+
     fun list(context: Context): List<Entry> {
         val f = journalFile(context)
         if (!f.exists()) return emptyList()
@@ -61,12 +68,12 @@ object StagingJournal {
         }.getOrDefault(emptyList())
     }
 
-    fun add(context: Context, e: Entry) {
+    fun add(context: Context, e: Entry) = synchronized(lock) {
         val cur = list(context).filterNot { it.key == e.key }
         write(context, cur + e)
     }
 
-    fun remove(context: Context, sessionId: String, fileId: String) {
+    fun remove(context: Context, sessionId: String, fileId: String) = synchronized(lock) {
         val cur = list(context)
         val next = cur.filterNot { it.sessionId == sessionId && it.fileId == fileId }
         if (next.size != cur.size) write(context, next)
@@ -82,7 +89,7 @@ object StagingJournal {
         nowMs: Long = System.currentTimeMillis(),
         activeSessionIds: Set<String> = emptySet(),
         maxAgeMs: Long = MAX_AGE_MS,
-    ): Int {
+    ): Int = synchronized(lock) {
         val cur = list(context)
         if (cur.isEmpty()) return 0
         var removed = 0
@@ -95,7 +102,7 @@ object StagingJournal {
             } else true
         }
         if (removed > 0) write(context, keep)
-        return removed
+        removed
     }
 
     private fun write(context: Context, entries: List<Entry>) {

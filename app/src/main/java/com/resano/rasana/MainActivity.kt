@@ -1482,9 +1482,11 @@ private fun RasanaApp() {
     // با بازشدن برنامه، فایل‌های در انتظار ذخیره بازیابی می‌شوند؛
     // پاک‌سازی کهنگی بر اساس زمان ثبت (۷ روز) است، نه mtime پوشه.
     LaunchedEffect(Unit) {
-        runCatching { StagingJournal.prune(appContext) }
-        val pending = StagingJournal.list(appContext).filter {
-            Staging.pathFor(appContext, it.sessionId, it.fileId, it.relPath, createDirs = false).exists()
+        val pending = withContext(Dispatchers.IO) {
+            runCatching { StagingJournal.prune(appContext) }
+            StagingJournal.list(appContext).filter {
+                Staging.pathFor(appContext, it.sessionId, it.fileId, it.relPath, createDirs = false).exists()
+            }
         }
         if (pending.isNotEmpty()) pendingSaves = pending
     }
