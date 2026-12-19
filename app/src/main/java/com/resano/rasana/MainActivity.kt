@@ -210,6 +210,19 @@ private data class SelectedItem(
 
 private data class SavedInfo(val uri: Uri, val name: String, val mime: String)
 
+/**
+ * نتیجهٔ ناقص پیمایش پوشه (یافتهٔ ۳): سقف ۲۰۰ قلم، عمق ۱۲ یا خطای دسترسی
+ * بی‌صدا رد نمی‌شود — پیش از افزودن به سبد، تأیید آگاهانهٔ کاربر می‌خواهد.
+ */
+private data class PendingWalk(
+    val items: List<SelectedItem>,
+    val totalSize: Long,
+    val hitLimit: Boolean,
+    val hitDepth: Boolean,
+    val unreadable: List<String>,
+    val walkCompleted: Boolean,
+)
+
 private data class InstalledApp(
     val packageName: String,
     val label: String,
@@ -1748,21 +1761,30 @@ private fun RasanaApp() {
         }
     }
 
+    // ── یافتهٔ ۳: پیمایش صادقانه — سقف/عمق/خطای دسترسی بی‌صدا رد نمی‌شود ──
+    var pendingWalk by remember { mutableStateOf<PendingWalk?>(null) }
+
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 val collected = mutableListOf<SelectedItem>()
                 var totalSize = 0L
+                var hitLimit = false
+                var hitDepth = false
+                val unreadable = mutableListOf<String>()
                 // پیمایش با فهرست از‌پیش‌خوانده‌شده: هر پوشه دقیقاً یک‌بار listFiles می‌شود.
                 // پوشهٔ خالی به‌صورت قلم ویژه (DIRECTORY_MIME، صفربایت) ثبت می‌شود تا گیرنده بازسازی‌اش کند؛
                 // سقف عمق ۱۲ مانع چرخهٔ symlink احتمالیِ درخت میزبان می‌شود (DocumentFile وضعیت لینک را معلوم نمی‌کند).
+                // پوشهٔ بدون دسترسی خوانده نمی‌شود و «خالی» جعل نمی‌شود (یافتهٔ ۳).
                 fun walk(children: Array<DocumentFile>, prefix: String, depth: Int) {
-                    if (collected.size >= 200 || depth > 12) return
+                    if (collected.size >= 200) { hitLimit = true; return }
+                    if (depth > 12) { hitDepth = true; return }
                     children.forEach { child ->
-                        if (collected.size >= 200) return
+                        if (collected.size >= 200) { hitLimit = true; return@forEach }
                         val childName = Safety.sanitizeDisplayName(child.name ?: "file")
                         val rel = if (prefix.isBlank()) childName else "$prefix/$childName"
                         if (child.isDirectory) {
+                            if (!child.canRead()) { unreadable.add(rel); return@forEach }
                             val kids = child.listFiles()
                             if (kids.isEmpty()) {
                                 collected.add(SelectedItem(
@@ -1787,20 +1809,92 @@ private fun RasanaApp() {
                         }
                     }
                 }
-                runCatching {
+                val walkCompleted = runCatching {
                     val root = DocumentFile.fromTreeUri(context, uri)
-                    if (root != null) walk(root.listFiles(), "", 0)
-                }
+                    if (root == null || !root.canRead()) false
+                    else { walk(root.listFiles(), "", 0); true }
+                }.getOrDefault(false)
                 withContext(Dispatchers.Main) {
-                    if (collected.isEmpty()) {
-                        status = "در این پوشه فایلی پیدا نشد"
-                    } else {
-                        collected.forEach { addSelection(it) }
-                        status = "${faDigits(collected.size.toString())} قلم از پوشه به سبد اضافه شد · ${formatSize(totalSize)}"
+                    when {
+                        collected.isEmpty() && !walkCompleted ->
+                            status = "پوشه باز نشد یا قابل خواندن نیست (دسترسی کافی نیست)"
+                        collected.isEmpty() ->
+                            status = "در این پوشه فایلی پیدا نشد"
+                        // نقص پیمایش ⇒ تأیید آگاهانه؛ هیچ انتخاب ناقصی «کامل» معرفی نمی‌شود
+                        hitLimit || hitDepth || unreadable.isNotEmpty() || !walkCompleted ->
+                            pendingWalk = PendingWalk(
+                                items = collected.toList(),
+                                totalSize = totalSize,
+                                hitLimit = hitLimit,
+                                hitDepth = hitDepth,
+                                unreadable = unreadable.toList(),
+                                walkCompleted = walkCompleted,
+                            )
+                        else -> {
+                            collected.forEach { addSelection(it) }
+                            status = "${faDigits(collected.size.toString())} قلم از پوشه به سبد اضافه شد · ${formatSize(totalSize)}"
+                        }
                     }
                 }
             }
         }
+    }
+
+    // دیالوگ تأیید انتخاب ناقص (یافتهٔ ۳)
+    pendingWalk?.let { pw ->
+        AlertDialog(
+            onDismissRequest = { pendingWalk = null },
+            containerColor = Color(0xFF171E3D),
+            title = { Text("پوشه ناقص خوانده شد", color = OnBg, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column {
+                    Text(
+                        "${faDigits(pw.items.size.toString())} قلم · ${formatSize(pw.totalSize)} خوانده شد",
+                        color = OnBg, fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    val bullets = buildList {
+                        if (pw.hitLimit) add("سقف ${faDigits("200")} قلم پیمایش تمام شد؛ بقیهٔ فایل‌ها جا ماندند")
+                        if (pw.hitDepth) add("عمق بیش از ${faDigits("12")} پوشه رد شد")
+                        if (pw.unreadable.isNotEmpty())
+                            add("${faDigits(pw.unreadable.size.toString())} پوشه قابل خواندن نبود: ${pw.unreadable.take(3).joinToString("، ")}")
+                        if (!pw.walkCompleted) add("پیمایش ناتمام ماند (خطای دسترسی)")
+                    }
+                    bullets.forEach { b ->
+                        Text("• $b", color = Amber, fontSize = 12.sp, modifier = Modifier.padding(vertical = 2.dp))
+                    }
+                    Text(
+                        "این انتخاب کامل نیست؛ با ادامه فقط همین ${faDigits(pw.items.size.toString())} قلم به سبد می‌رود.",
+                        color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pw.items.forEach { addSelection(it) }
+                        status = buildString {
+                            append(faDigits(pw.items.size.toString()))
+                            append(" قلم (ناقص) به سبد اضافه شد · ")
+                            append(formatSize(pw.totalSize))
+                            if (pw.unreadable.isNotEmpty()) {
+                                append(" · ")
+                                append(faDigits(pw.unreadable.size.toString()))
+                                append(" پوشه خوانده نشد")
+                            }
+                        }
+                        pendingWalk = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Purple, contentColor = Color.White),
+                    shape = RoundedCornerShape(16.dp)
+                ) { Text("افزودن همین‌ها", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingWalk = null; status = "افزودن پوشه لغو شد" }) {
+                    Text("انصراف", color = Muted)
+                }
+            }
+        )
     }
 
     fun loadMusic() {
@@ -3349,12 +3443,22 @@ private fun RasanaApp() {
                         color = OnBg, fontWeight = FontWeight.Bold
                     )
                     LazyColumn(Modifier.heightIn(max = 300.dp).padding(top = 10.dp)) {
+                        // یافتهٔ ۹: فایل‌های هم‌نامِ پوشه‌های متفاوت باید پیش از پذیرش قابل تفکیک باشند
+                        val nameCounts = po.items.groupingBy { it.name.substringAfterLast('/') }.eachCount()
                         items(regularItems) { meta ->
+                            val baseName = meta.name.substringAfterLast('/')
+                            val parentPath = meta.name.substringBeforeLast('/', "")
+                            val isDuplicate = (nameCounts[baseName] ?: 0) > 1
                             Row(
                                 Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalAlignment = Alignment.Top
                             ) {
-                                Text(meta.name.substringAfterLast('/'), color = OnBg, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                Column(Modifier.weight(1f)) {
+                                    Text(baseName, color = OnBg, fontSize = 13.sp)
+                                    if (isDuplicate && parentPath.isNotBlank()) {
+                                        Text("در: $parentPath", color = Muted, fontSize = 11.sp)
+                                    }
+                                }
                                 Text(formatSize(meta.sizeBytes), color = Muted, fontSize = 12.sp)
                             }
                         }
