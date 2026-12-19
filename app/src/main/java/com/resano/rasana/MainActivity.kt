@@ -139,6 +139,7 @@ import com.resano.rasana.core.Hashing
 import com.resano.rasana.core.PairMode
 import com.resano.rasana.core.PairingFactory
 import com.resano.rasana.core.PairingSession
+import com.resano.rasana.core.ReceiveResult
 import com.resano.rasana.core.Safety
 import com.resano.rasana.engine.MediaStorePublisher
 import com.resano.rasana.engine.TransferService
@@ -1006,6 +1007,11 @@ private fun RasanaApp() {
                         if (created && meta.name.startsWith("game-data/")) {
                             onGameDataItemPublished(treeStr, meta.name)
                         }
+                        // ack ذخیره به فرستنده (یافتهٔ ۱)
+                        connectedId?.let { ep ->
+                            if (created) transport.ackFileSaved(ep, meta.id)
+                            else transport.ackFileFailed(ep, meta.id, "publish")
+                        }
                         status = if (created) "پوشه ساخته شد: ${meta.name}"
                             else "ساخت پوشه ناموفق (دسترسی ذخیره‌سازی کافی نیست): ${meta.name}"
                         if (signerReviews.isEmpty() && receivingDoneFiles >= receivingTotalFiles) {
@@ -1022,6 +1028,8 @@ private fun RasanaApp() {
                 }
                 staged.delete()
                 withContext(Dispatchers.Main) {
+                    // ack ذخیره موفق به فرستنده (یافتهٔ ۱): فقط پس از finalize واقعی ردیف
+                    connectedId?.let { transport.ackFileSaved(it, meta.id) }
                     val isGameDataFile = meta.name.startsWith("game-data/")
                     val isBundleFile = meta.name.startsWith("app-bundle/")
                     var lastGameDataFile = false
@@ -1066,6 +1074,8 @@ private fun RasanaApp() {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     // P0: در شکست انتشار staged حذف نمی‌شود — نسخهٔ سالم برای تلاش مجدد می‌ماند
+                    // ack منفی (یافتهٔ ۱): فرستنده بداند ذخیرهٔ این قلم موفق نبود
+                    connectedId?.let { transport.ackFileFailed(it, meta.id, "publish") }
                     status = "خطا در ذخیره فایل: ${e.message} — نسخهٔ دریافتی موقت نگه داشته شد"
                 }
             }
@@ -1188,12 +1198,25 @@ private fun RasanaApp() {
                 TransferService.stop(appContext)
                 if (!success) logDiag(message.ifBlank { "ارسال ناموفق بود" })
                 status = when {
-                    success -> if (wasUpdate) "آپدیت رسانا فرستاده شد" else "ارسال کامل شد"
+                    // یافتهٔ ۱: پیام تسویه (ذخیرهٔ تأییدشده/ناقص/تأییدنشده) جایگزین «ارسال کامل شد» کور می‌شود
+                    success -> if (wasUpdate) "آپدیت رسانا فرستاده شد"
+                        else message.ifBlank { "ارسال کامل شد" }
                     message.isBlank() -> "ارسال ناموفق بود"
                     else -> message
                 }
                 if (success) {
                     selectedItems.clear()
+                }
+            }
+
+            /** شمارندهٔ زندهٔ «ارسال شد / ذخیره شد» حین تسویه (یافتهٔ ۱). */
+            override fun onFileSaveResult(savedCount: Int, failedCount: Int, totalCount: Int) {
+                phaseText = buildString {
+                    append("تأیید ذخیره: ")
+                    append(faDigits(savedCount.toString()))
+                    append(" از ")
+                    append(faDigits(totalCount.toString()))
+                    if (failedCount > 0) append(" · ${faDigits(failedCount.toString())} ناموفق")
                 }
             }
 
@@ -1207,17 +1230,30 @@ private fun RasanaApp() {
                 )
             }
 
-            override fun onReceiveFinished(meta: FileItemMeta, staged: File, verified: Boolean) {
+            override fun onReceiveFinished(meta: FileItemMeta, staged: File, result: ReceiveResult) {
                 receivingDoneFiles += 1
-                if (!verified) {
+                if (!result.verified) {
+                    // یافتهٔ ۸: نوع خطا تا رابط حفظ می‌شود — «ناقص»، «بیش از حد» و «هش خراب» جدا گزارش می‌شوند
+                    val reason = when {
+                        result.overflow -> "حجم بیش از حد اعلام‌شده بود"
+                        result.transferred < meta.sizeBytes ->
+                            "ناقص رسید (${formatSize(result.transferred)} از ${formatSize(meta.sizeBytes)})"
+                        else -> "هش تطبیق نکرد"
+                    }
+                    val ackReason = when {
+                        result.overflow -> "overflow"
+                        result.transferred < meta.sizeBytes -> "truncated"
+                        else -> "hash"
+                    }
                     runCatching { staged.delete() }
+                    connectedId?.let { transport.ackFileFailed(it, meta.id, ackReason) }
                     history.add(0, HistoryEntry(
                         title = meta.name.substringAfterLast('/'),
-                        subtitle = "دریافت ناموفق · هش تطبیق نکرد",
+                        subtitle = "دریافت ناموفق · $reason",
                         outgoing = false, sizeBytes = meta.sizeBytes, peerName = connectedName
                     ))
                     persistHistory()
-                    status = "فایل «${meta.name.substringAfterLast('/')}» به‌خاطر عدم تطابق هش ذخیره نشد"
+                    status = "فایل «${meta.name.substringAfterLast('/')}» ذخیره نشد: $reason"
                     if (receivingDoneFiles >= receivingTotalFiles) {
                         transferActive = false
                         TransferService.stop(appContext)
@@ -3806,6 +3842,8 @@ private fun RasanaApp() {
                                 o.staged.delete()
                                 withContext(Dispatchers.Main) {
                                     signerReviews.removeAt(0)
+                                    // ack ذخیره موفق (یافتهٔ ۱)
+                                    transport.ackFileSaved(o.endpointId, o.meta.id)
                                     history.add(
                                         0,
                                         HistoryEntry(
@@ -3829,6 +3867,8 @@ private fun RasanaApp() {
                             } catch (e: Exception) {
                                 withContext(Dispatchers.Main) {
                                     // P0: شکست انتشار ≠ حذف داده؛ قلم در صف می‌ماند تا «پذیرفتن و ذخیره» دوباره تلاش کند
+                                    // ack منفی (یافتهٔ ۱): فرستنده منتظر نماند
+                                    transport.ackFileFailed(o.endpointId, o.meta.id, "publish")
                                     status = "خطا در ذخیره: ${e.message} — برای تلاش مجدد «پذیرفتن و ذخیره» را بزن"
                                 }
                             } finally {
@@ -3850,6 +3890,8 @@ private fun RasanaApp() {
                 TextButton(onClick = {
                     if (publishInFlight.value) return@TextButton // F3: لغو حین انتشار مجاز نیست
                     runCatching { o.staged.delete() }
+                    // ack رد کاربر (یافتهٔ ۱): فرستنده بداند این قلم هرگز ذخیره نشد
+                    transport.ackFileFailed(o.endpointId, o.meta.id, "reject")
                     signerReviews.removeAt(0)
                     if (signerReviews.isEmpty() && receivingDoneFiles >= receivingTotalFiles) {
                         transferActive = false

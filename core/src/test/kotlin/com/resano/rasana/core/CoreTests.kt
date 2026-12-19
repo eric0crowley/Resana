@@ -371,5 +371,72 @@ fun main() {
         }
     }
 
+    /* ── تسویهٔ نشست: «ارسال شد» ≠ «ذخیره شد» (یافتهٔ ۱) ──────────── */
+    run {
+        fun acks(vararg pairs: Pair<String, SessionSettlement.Ack>): Map<String, SessionSettlement.Ack> =
+            pairs.toMap()
+
+        fun decide(
+            total: Int,
+            acked: Map<String, SessionSettlement.Ack>,
+            done: Boolean,
+            acksSeen: Boolean,
+            disconnected: Boolean,
+            now: Long = 10_000L,
+            doneAt: Long = 9_000L,
+            timeout: Long = 300_000L,
+        ) = SessionSettlement.decide(total, acked, done, acksSeen, disconnected, now, doneAt, timeout)
+
+        // ۱) همه ذخیره شد → موفقیت کامل
+        val d1 = decide(3, acks("f1" to SessionSettlement.Ack.SAVED, "f2" to SessionSettlement.Ack.SAVED, "f3" to SessionSettlement.Ack.SAVED), true, true, false)
+        check(d1 is SessionSettlement.Decision.Finish && d1.success &&
+            d1.kind == SessionSettlement.FinishKind.ALL_SAVED && d1.saved == 3 && d1.unconfirmed == 0,
+            "all saved → ALL_SAVED success (got=$d1)")
+
+        // ۲) پذیرش گزارش: دو ذخیره + یک ناموفق ⇒ دو موفقیت و یک مورد پیگیری، نه موفقیت کل سبد
+        val d2 = decide(3, acks("f1" to SessionSettlement.Ack.SAVED, "f2" to SessionSettlement.Ack.SAVED, "f3" to SessionSettlement.Ack.FAILED), true, true, false)
+        check(d2 is SessionSettlement.Decision.Finish && !d2.success &&
+            d2.kind == SessionSettlement.FinishKind.PARTIAL_FAILURE && d2.saved == 2 && d2.failed == 1,
+            "2 saved + 1 failed → PARTIAL_FAILURE not basket success (got=$d2)")
+
+        // ۳) ارسال کامل، ack نرسیده، مهلت نگذشته → صبر
+        val d3 = decide(2, acks(), true, false, false, now = 10_000L, doneAt = 9_000L, timeout = 300_000L)
+        check(d3 is SessionSettlement.Decision.Wait, "acks pending inside timeout → Wait (got=$d3)")
+
+        // ۴) مهلت گذشته و ack دیده شده ولی ناقص → تأییدنشده
+        val d4 = decide(2, acks("f1" to SessionSettlement.Ack.SAVED), true, true, false,
+            now = 9_000L + 300_000L, doneAt = 9_000L, timeout = 300_000L)
+        check(d4 is SessionSettlement.Decision.Finish && !d4.success &&
+            d4.kind == SessionSettlement.FinishKind.UNCONFIRMED && d4.unconfirmed == 1,
+            "timeout with partial acks → UNCONFIRMED (got=$d4)")
+
+        // ۵) مهلت گذشته، هیچ ack (گیرندهٔ قدیمی) → رفتار قبلی: موفقیت ارسال
+        val d5 = decide(2, acks(), true, false, false,
+            now = 9_000L + 300_001L, doneAt = 9_000L, timeout = 300_000L)
+        check(d5 is SessionSettlement.Decision.Finish && d5.success &&
+            d5.kind == SessionSettlement.FinishKind.LEGACY_SUCCESS,
+            "legacy peer timeout → LEGACY_SUCCESS (got=$d5)")
+
+        // ۶) قطع ارتباط با ack ناقص → تأییدنشده (پیش از مهلت، حتی بدون هیچ ack)
+        val d6 = decide(3, acks("f1" to SessionSettlement.Ack.SAVED), true, true, disconnected = true)
+        check(d6 is SessionSettlement.Decision.Finish && !d6.success &&
+            d6.kind == SessionSettlement.FinishKind.UNCONFIRMED && d6.unconfirmed == 2,
+            "disconnect with pending acks → UNCONFIRMED (got=$d6)")
+
+        // ۷) ارسال نیمه‌تمام → صبر (قابل ادامه با resume؛ تسویه نکن)
+        val d7 = decide(3, acks("f1" to SessionSettlement.Ack.SAVED), done = false, acksSeen = true, disconnected = false)
+        check(d7 is SessionSettlement.Decision.Wait, "mid-payload → Wait even with acks (got=$d7)")
+
+        // ۸) همهٔ ackها رسیده باشد قطع ارتباط مانع نیست
+        val d8 = decide(2, acks("f1" to SessionSettlement.Ack.SAVED, "f2" to SessionSettlement.Ack.SAVED), true, true, disconnected = true)
+        check(d8 is SessionSettlement.Decision.Finish && d8.success &&
+            d8.kind == SessionSettlement.FinishKind.ALL_SAVED, "all acked before disconnect → success (got=$d8)")
+
+        // ۹) ack تکراری/ناشناس شمرده نمی‌شود: فقط تعداد قلم‌های basket مبناست
+        val d9 = decide(1, acks("f1" to SessionSettlement.Ack.SAVED), true, true, false)
+        check(d9 is SessionSettlement.Decision.Finish && d9.success && d9.saved == 1,
+            "single-item basket settles (got=$d9)")
+    }
+
     println("ALL $checks CORE CHECKS PASSED")
 }
