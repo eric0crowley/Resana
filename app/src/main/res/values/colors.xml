@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="rasana_bg">#070A20</color>
+    <color name="rasana_bg_top">#0D1230</color>
+    <color name="rasana_violet">#7C6CFF</color>
+    <color name="rasana_teal">#2DD4BF</color>
+    <color name="rasana_stroke">#232B57</color>
+    <color name="rasana_on_bg">#EEF1FF</color>
+</resources>
