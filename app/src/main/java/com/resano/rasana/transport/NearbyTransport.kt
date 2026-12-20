@@ -42,7 +42,14 @@ import java.util.concurrent.Executors
  *  4) گیرنده هش را حین نوشتن استریم حساب می‌کند و با هش manifest مقایسه می‌کند.
  * هیچ استریمی قبل از قبول گیرنده شروع نمی‌شود.
  */
-class NearbyTransport(context: Context, private val listener: Listener) {
+class NearbyTransport(context: Context, listener: Listener) {
+
+    /**
+     * یافتهٔ #2: listener قابل-تعویض — رابطِ بازسازی‌شده خودش را وصل می‌کند
+     * بی‌آنکه transport (و نشست جاری) تخریب شود. هر رویداد به آخرین listener می‌رود.
+     */
+    @Volatile
+    var listener: Listener = listener
 
     interface Listener {
         fun onPeerFound(endpointId: String, name: String)
@@ -752,6 +759,28 @@ class NearbyTransport(context: Context, private val listener: Listener) {
             // نشست از سمت گیرنده هم می‌تواند در جریان باشد
             acceptedSessions.clear()
         }
+    }
+
+    // ── یافتهٔ #2: پرس‌وجوی وضعیت برای بازگردانی رابطِ بازسازی‌شده ──
+
+    /** endpointهای متصل فعلی. */
+    fun connectedEndpoints(): Set<String> = connected.toSet()
+
+    /** endpoint دارای ارسال فعال (برنامهٔ ارسال در جریان). */
+    fun activeSendEndpoint(): String? = outgoingPlans.keys.firstOrNull()
+
+    /** آیا دریافت یا پیشنهادی در جریان است؟ (sessionهای خوابیدهٔ ack شمرده نمی‌شوند) */
+    fun hasActiveReceive(): Boolean =
+        incomingPayloadByEndpoint.isNotEmpty() || fileQueues.isNotEmpty() || pendingOffers.isNotEmpty()
+
+    /** snapshot پیشنهادِ در انتظار تصمیم — برای بازسازی دیالوگ پس از بازسازی رابط. */
+    fun pendingOfferSnapshot(): Triple<String, String, List<FileItemMeta>>? =
+        pendingOffers.entries.firstOrNull()?.let { (ep, v) -> Triple(ep, v.first, v.second) }
+
+    /** لغو همهٔ انتقال‌های فعال بدون رابط کاربری (مبدأ: دکمهٔ «لغو» در اعلان سرویس). */
+    fun cancelAllActive() {
+        val eps = (outgoingPlans.keys + incomingPayloadByEndpoint.keys + pendingOffers.keys).toSet()
+        eps.forEach { cancelCurrent(it) }
     }
 
     fun startDiscovery(localName: String) {

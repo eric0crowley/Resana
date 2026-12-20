@@ -149,6 +149,7 @@ import com.resano.rasana.pair.QrCode
 import com.resano.rasana.pair.QrScannerView
 import com.resano.rasana.security.ApkSigner
 import com.resano.rasana.transport.NearbyTransport
+import com.resano.rasana.transport.TransferHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1121,8 +1122,11 @@ private fun RasanaApp() {
         }
     }
 
-    val transport = remember {
-        NearbyTransport(appContext, object : NearbyTransport.Listener {
+    // یافتهٔ #2: transport سطح-فرایند است (TransferHost) — با بازسازی رابط نمی‌میرد؛
+    // اینجا فقط listener موقتِ رابط ساخته می‌شود و در DisposableEffect وصل/جدا می‌شود.
+    val transport = TransferHost.get(appContext)
+    val uiListener = remember {
+        object : NearbyTransport.Listener {
             override fun onPeerFound(endpointId: String, name: String) {
                 peers[endpointId] = name
             }
@@ -1405,7 +1409,7 @@ private fun RasanaApp() {
                     TransferService.stop(appContext)
                 }
             }
-        })
+        }
     }
     /** اگر طرف مقابل نسخه‌ی قدیمی‌تری دارد (یا نسخه‌اش پس از اتصال اعلام نشد و قدیمی به نظر می‌رسد)،
      *  نسخه‌ی فعلی رسانا را خودکار به‌صورت یک پیشنهاد آپدیت می‌فرستد. */
@@ -1501,19 +1505,38 @@ private fun RasanaApp() {
         onDispose { runCatching { (context as? ComponentActivity)?.lifecycle?.removeObserver(obs) } }
     }
 
-    DisposableEffect(transport) {
-        TransferService.Registry.onCancelRequested = {
-            connectedId?.let { transport.cancelCurrent(it) }
-            sending = false
-            transferActive = false
-            resetProgress()
+    // یافتهٔ #2: رابط فقط نظاره‌گر است — وصل/جدا کردن listener بدون shutdown؛
+    // لغو اعلان دیگر به رابط وابسته نیست (TransferHost از سرویس مستقیم لغو می‌کند).
+    DisposableEffect(transport, uiListener) {
+        TransferHost.attach(uiListener)
+        // بازگردانی وضعیت پس از بازسازی رابط: نشستِ جاری بدون «نشست تکراری» ادامه می‌یابد؛
+        // اعداد پیشرفت با اولین رویداد بعدی تازه می‌شوند.
+        val activeSend = transport.activeSendEndpoint()
+        val activeRecv = transport.hasActiveReceive()
+        val live = activeSend ?: transport.connectedEndpoints().firstOrNull()
+        if (live != null && connectedId == null) {
+            connectedId = live
+            connectedName = peers[live] ?: connectedName.ifBlank { "گیرنده" }
+        }
+        if (activeSend != null) {
+            sending = true
+            transferActive = true
+            phaseText = "ادامهٔ ارسال…"
+        }
+        if (activeRecv) transferActive = true
+        if (pendingOffer == null) {
+            transport.pendingOfferSnapshot()?.let { (ep, sess, items) ->
+                pendingOffer = BasketOffer(ep, sess, items)
+                receivingTotalFiles = items.size
+                transferActive = true
+                phaseText = "پیشنهاد دریافت ${faDigits(items.size.toString())} فایل"
+            }
+        }
+        if (activeSend == null && !activeRecv && transport.pendingOfferSnapshot() == null) {
+            // رویداد پایان در بازهٔ وصل‌نشدن رابط گم رفته باشد، اعلان بی‌جا نماند (stop روی سرویس خاموش بی‌خطر است)
             TransferService.stop(appContext)
-            status = "انتقال لغو شد"
         }
-        onDispose {
-            TransferService.Registry.onCancelRequested = null
-            transport.shutdown()
-        }
+        onDispose { TransferHost.detach(uiListener) }
     }
 
     fun cancelCurrentTransfer() {
