@@ -18,8 +18,11 @@ import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
 import com.resano.rasana.core.DIRECTORY_MIME
 import com.resano.rasana.core.FileItemMeta
+import com.resano.rasana.core.ReceiveResult
 import com.resano.rasana.core.Safety
+import com.resano.rasana.core.SessionSettlement
 import com.resano.rasana.core.receiveToStaged
+import com.resano.rasana.engine.Staging
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -39,7 +42,14 @@ import java.util.concurrent.Executors
  *  4) گیرنده هش را حین نوشتن استریم حساب می‌کند و با هش manifest مقایسه می‌کند.
  * هیچ استریمی قبل از قبول گیرنده شروع نمی‌شود.
  */
-class NearbyTransport(context: Context, private val listener: Listener) {
+class NearbyTransport(context: Context, listener: Listener) {
+
+    /**
+     * یافتهٔ #2: listener قابل-تعویض — رابطِ بازسازی‌شده خودش را وصل می‌کند
+     * بی‌آنکه transport (و نشست جاری) تخریب شود. هر رویداد به آخرین listener می‌رود.
+     */
+    @Volatile
+    var listener: Listener = listener
 
     interface Listener {
         fun onPeerFound(endpointId: String, name: String)
@@ -55,8 +65,11 @@ class NearbyTransport(context: Context, private val listener: Listener) {
         fun onSendProgress(transferred: Long, total: Long)
         fun onSendFileFinished(meta: FileItemMeta)
         fun onSendSessionFinished(success: Boolean, message: String)
+        /** نتیجهٔ ذخیرهٔ یک قلم نزد گیرنده به فرستنده رسید (ack)؛ شمارندهٔ زنده برای رابط. */
+        fun onFileSaveResult(savedCount: Int, failedCount: Int, totalCount: Int) {}
         fun onReceiveProgress(transferred: Long, total: Long)
-        fun onReceiveFinished(meta: FileItemMeta, staged: File, verified: Boolean)
+        /** نتیجهٔ کامل دریافت: verified، overflow و تعداد بایت رسیده (یافتهٔ ۸: خطا نوعش را حفظ می‌کند). */
+        fun onReceiveFinished(meta: FileItemMeta, staged: File, result: ReceiveResult)
         /** توکن QR طرف مقابل پس از اتصال رسید (SHA-256 توکن به‌صورت hex). */
         fun onAuthToken(endpointId: String, tokenHashHex: String)
         fun onAuthOk(endpointId: String)
@@ -82,7 +95,19 @@ class NearbyTransport(context: Context, private val listener: Listener) {
         var currentPayloadId: Long = -1L,
         var currentMeta: FileItemMeta? = null,
         var currentStream: InputStream? = null,
-        var resumeOffsets: Map<String, Long> = emptyMap()
+        var resumeOffsets: Map<String, Long> = emptyMap(),
+        // ── تسویهٔ صادقانه (یافته‌های ۱ و ۵) ──
+        /** شناسهٔ پیلود BYTESِ مانیفست پیشنهاد؛ تحویل آن، مهلت پاسخ گیرنده را شروع می‌کند. */
+        var manifestPayloadId: Long = -1L,
+        var guardArmed: Boolean = false,
+        /** آیا تاکنون هر نوع ack از گیرنده رسیده؟ (تفکیک گیرندهٔ قدیمی از جدید) */
+        var acksSeen: Boolean = false,
+        /** ack هر قلم: fileId → SAVED/FAILED */
+        val acked: MutableMap<String, SessionSettlement.Ack> = mutableMapOf(),
+        /** زمان پایان ارسال آخرین پیلود (0 = هنوز تمام نشده) */
+        var payloadsDoneAtMs: Long = 0L,
+        /** نسل تایمر تسویه؛ برای بی‌اثرکردن تایمرهای قدیمی */
+        var settleGen: Int = 0,
     )
 
     private val appContext: Context = context.applicationContext
@@ -99,6 +124,8 @@ class NearbyTransport(context: Context, private val listener: Listener) {
     /** برنامه‌ی ارسال فعال، به‌ازای endpoint (سمت فرستنده). */
     private val outgoingPlans = ConcurrentHashMap<String, OutgoingPlan>()
     private val incomingPayloadByEndpoint = ConcurrentHashMap<String, Long>()
+    /** نشستِ پذیرفته‌شدهٔ سمت گیرنده، به‌ازای endpoint — مبنای ack ذخیره. */
+    private val recvSessions = ConcurrentHashMap<String, String>()
 
     private fun post(block: () -> Unit) {
         main.post(block)
@@ -126,10 +153,32 @@ class NearbyTransport(context: Context, private val listener: Listener) {
             acceptedSessions.clear()
             fileQueues.remove(endpointId)
             incomingPayloadByEndpoint.remove(endpointId)
-            val plan = outgoingPlans.remove(endpointId)
+            recvSessions.remove(endpointId)
+            val plan = outgoingPlans[endpointId]
             plan?.cancelled = true
             runCatching { plan?.currentStream?.close() }
+            // اول پیام قطع ارتباط، بعد تسویه — تا وضعیت نهایی، پیام صادقانهٔ «تأیید نشده» باشد
             post { listener.onDisconnected(endpointId) }
+            if (plan != null) {
+                outgoingPlans.remove(endpointId)
+                // یافتهٔ ۱: ارسال کامل بوده ولی ذخیرهٔ بعضی قلم‌ها ack نشده ⇒
+                // «اتصال قطع شد؛ ذخیره تأیید نشد» گزارش می‌شود — نه موفقیت خاموش.
+                if (plan.payloadsDoneAtMs > 0L && plan.acked.size < plan.items.size) {
+                    val decision = SessionSettlement.decide(
+                        totalItems = plan.items.size,
+                        acked = plan.acked,
+                        allPayloadsDone = true,
+                        acksSeen = plan.acksSeen,
+                        disconnected = true,
+                        nowMs = System.currentTimeMillis(),
+                        payloadsDoneAtMs = plan.payloadsDoneAtMs,
+                    )
+                    if (decision is SessionSettlement.Decision.Finish) {
+                        val msg = finishMessage(plan, decision, disconnected = true)
+                        post { listener.onSendSessionFinished(decision.success, msg) }
+                    }
+                }
+            }
         }
     }
 
@@ -154,6 +203,22 @@ class NearbyTransport(context: Context, private val listener: Listener) {
 
         override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
             val plan = outgoingPlans[endpointId] ?: return
+            // تحویل پیشنهاد (پیلود BYTES مانیفست): مهلت پاسخ گیرنده از لحظهٔ تحویل حساب می‌شود،
+            // نه از لحظهٔ فراخوانی sendOffer (یافتهٔ ۵).
+            if (plan.manifestPayloadId >= 0L && update.payloadId == plan.manifestPayloadId) {
+                when (update.status) {
+                    PayloadTransferUpdate.Status.SUCCESS -> armOfferGuard(endpointId, plan)
+                    PayloadTransferUpdate.Status.CANCELED, PayloadTransferUpdate.Status.FAILURE -> {
+                        if (plan.index == 0 && plan.currentPayloadId < 0L && !plan.cancelled) {
+                            plan.cancelled = true
+                            outgoingPlans.remove(endpointId)
+                            post { listener.onSendSessionFinished(false, "ارسال پیشنهاد ناتمام ماند") }
+                        }
+                    }
+                    else -> Unit
+                }
+                return
+            }
             if (update.payloadId != plan.currentPayloadId) return
             when (update.status) {
                 PayloadTransferUpdate.Status.IN_PROGRESS -> {
@@ -235,6 +300,9 @@ class NearbyTransport(context: Context, private val listener: Listener) {
                 if (hash.isNotBlank()) post { listener.onAuthToken(endpointId, hash.lowercase()) }
             }
             "auth-ok" -> post { listener.onAuthOk(endpointId) }
+            // ack ذخیره از گیرنده (یافتهٔ ۱): «ارسال شد» با «ذخیره شد» فرق می‌کند
+            "file-saved" -> handleFileAck(endpointId, obj, saved = true)
+            "file-failed" -> handleFileAck(endpointId, obj, saved = false)
             "app-version" -> {
                 val vc = obj.optInt("vc")
                 val vn = obj.optString("vn")
@@ -361,29 +429,25 @@ class NearbyTransport(context: Context, private val listener: Listener) {
                     onProgress = { t -> post { listener.onReceiveProgress(t, offer.meta.sizeBytes) } },
                 )
                 incomingPayloadByEndpoint.remove(endpointId)
-                post { listener.onReceiveFinished(offer.meta, staged, result.verified) }
+                post { listener.onReceiveFinished(offer.meta, staged, result) }
             } catch (e: Exception) {
                 incomingPayloadByEndpoint.remove(endpointId)
+                // خطای ورودی/دیسک: به فرستنده ack منفی می‌دهیم تا نشست بی‌جهت منتظر نماند
+                ackFileFailed(endpointId, offer.meta.id, "io")
                 post { listener.onError("دریافت ناموفق: ${e.message}") }
             }
         }
     }
 
     /**
-     * مسیر استیج هر قلم داخل نشست: زیرپوشهٔ یکتای `id` (مثل f1, f2) تا دو قلم هم‌نام
-     * در یک سبد یا دو انتخاب با مسیر نسبی یکسان روی هم نیفتند و resume هر کدام جدا بماند.
-     * پوشه‌های میانی مسیر نسبی ساخته می‌شوند.
+     * مسیر استیج هر قلم داخل نشست — از منبع واحد Staging (همان مسیری که
+     * دفترچهٔ «در انتظار ذخیره» برای بازیابی استفاده می‌کند؛ یافتهٔ ۴).
      */
-    private fun stagingFor(sessionId: String, id: String, relativePath: String): File {
-        val safeRel = Safety.sanitizeRelativePath(relativePath)
-            ?: Safety.sanitizeDisplayName(relativePath)
-        val safeSession = sessionId.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64).ifBlank { "session" }
-        val safeId = id.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64).ifBlank { "item" }
-        val dir = File(appContext.filesDir, "staging/$safeSession/$safeId")
-        val target = File(dir, safeRel)
-        target.parentFile?.mkdirs()
-        return target
-    }
+    private fun stagingFor(sessionId: String, id: String, relativePath: String): File =
+        Staging.pathFor(appContext, sessionId, id, relativePath)
+
+    /** نشستِ پذیرفته‌شدهٔ سمت گیرنده برای endpoint — مبنای ثبت دفترچهٔ ذخیره. */
+    fun currentRecvSession(endpointId: String): String? = recvSessions[endpointId]
 
     private fun sendControl(endpointId: String, type: String, sessionId: String) {
         val msg = JSONObject().apply {
@@ -430,8 +494,29 @@ class NearbyTransport(context: Context, private val listener: Listener) {
                 put("vn", updateVersionName)
             }
         }.toString()
-        client.sendPayload(endpointId, Payload.fromBytes(manifest.toByteArray(Charsets.UTF_8)))
-        // نگهبان مهلت پاسخ گیرنده: اگر گیرنده دیالوگ را قبول/رد نکند، ارسال برای همیشه آویزان نمی‌ماند.
+        val manifestPayload = Payload.fromBytes(manifest.toByteArray(Charsets.UTF_8))
+        plan.manifestPayloadId = manifestPayload.id
+        client.sendPayload(endpointId, manifestPayload)
+            // یافتهٔ ۵: نتیجهٔ غیرهم‌زمان sendPayload بررسی می‌شود؛ شکست تحویل همان‌جا نشست را می‌بندد
+            .addOnFailureListener { e ->
+                if (outgoingPlans[endpointId] === plan) {
+                    plan.cancelled = true
+                    outgoingPlans.remove(endpointId)
+                    post { listener.onSendSessionFinished(false, "ارسال پیشنهاد ناموفق: ${e.message}") }
+                }
+            }
+        // اگر رویداد تحویل (SUCCESS پیلود BYTES) هرگز نرسید، مهلت پاسخ از همین‌جا کلید می‌خورد
+        main.postDelayed({ armOfferGuard(endpointId, plan) }, OFFER_FALLBACK_ARM_MS)
+    }
+
+    /**
+     * مهلت ۲ دقیقه‌ای پاسخ گیرنده (یافتهٔ ۵): از لحظهٔ تحویل پیشنهاد شروع می‌شود،
+     * نه از لحظهٔ فراخوانی sendOffer — و فقط یک‌بار کلید می‌خورد (بدون پیام تکراری).
+     */
+    private fun armOfferGuard(endpointId: String, plan: OutgoingPlan) {
+        if (plan.guardArmed || plan.cancelled) return
+        if (plan.index > 0 || plan.currentPayloadId >= 0L) return // قبول رسیده؛ ارسال شروع شده
+        plan.guardArmed = true
         main.postDelayed({
             val p = outgoingPlans[endpointId]
             if (p === plan && !plan.cancelled && plan.index == 0 && plan.currentPayloadId < 0L) {
@@ -439,14 +524,82 @@ class NearbyTransport(context: Context, private val listener: Listener) {
                 outgoingPlans.remove(endpointId)
                 post { listener.onSendSessionFinished(false, "گیرنده پاسخ نداد؛ پیشنهاد پس از ۲ دقیقه لغو شد") }
             }
-        }, 120_000L)
+        }, OFFER_GUARD_MS)
     }
+
+    /** ack ذخیره از گیرنده: قلم را ثبت و نشست را تسویه می‌کند (یافتهٔ ۱). */
+    private fun handleFileAck(endpointId: String, obj: JSONObject, saved: Boolean) {
+        val plan = outgoingPlans[endpointId] ?: return
+        if (obj.optString("sessionId") != plan.sessionId) return
+        val fileId = obj.optString("fileId")
+        if (fileId.isEmpty() || plan.items.none { it.id == fileId }) return
+        if (plan.acked.containsKey(fileId)) return
+        plan.acked[fileId] = if (saved) SessionSettlement.Ack.SAVED else SessionSettlement.Ack.FAILED
+        plan.acksSeen = true
+        val savedCount = plan.acked.values.count { it == SessionSettlement.Ack.SAVED }
+        val failedCount = plan.acked.values.count { it == SessionSettlement.Ack.FAILED }
+        post { listener.onFileSaveResult(savedCount, failedCount, plan.items.size) }
+        settle(endpointId, plan)
+    }
+
+    /**
+     * تسویهٔ نشست با منطق خالص SessionSettlement: فقط با همهٔ ackها «کامل»؛
+     * قطع ارتباط/مهلت بی‌پاسخ ⇒ «تأیید نشده»؛ گیرندهٔ قدیمی ⇒ رفتار قبلی.
+     */
+    private fun settle(endpointId: String, plan: OutgoingPlan) {
+        if (plan.cancelled) return
+        if (outgoingPlans[endpointId] !== plan) return
+        val decision = SessionSettlement.decide(
+            totalItems = plan.items.size,
+            acked = plan.acked,
+            allPayloadsDone = plan.payloadsDoneAtMs > 0L,
+            acksSeen = plan.acksSeen,
+            disconnected = endpointId !in connected,
+            nowMs = System.currentTimeMillis(),
+            payloadsDoneAtMs = plan.payloadsDoneAtMs,
+        )
+        when (decision) {
+            SessionSettlement.Decision.Wait -> return
+            is SessionSettlement.Decision.Finish -> {
+                outgoingPlans.remove(endpointId)
+                plan.cancelled = true
+                val disconnected = endpointId !in connected
+                post { listener.onSendSessionFinished(decision.success, finishMessage(plan, decision, disconnected)) }
+            }
+        }
+    }
+
+    /** پیام فارسیِ تسویه برای نمایش به کاربر فرستنده. */
+    private fun finishMessage(plan: OutgoingPlan, d: SessionSettlement.Decision.Finish, disconnected: Boolean): String =
+        when (d.kind) {
+            SessionSettlement.FinishKind.ALL_SAVED -> "ارسال و ذخیرهٔ ${d.saved} فایل تأیید شد"
+            SessionSettlement.FinishKind.LEGACY_SUCCESS -> ""
+            SessionSettlement.FinishKind.PARTIAL_FAILURE -> {
+                val names = plan.items
+                    .filter { plan.acked[it.id] == SessionSettlement.Ack.FAILED }
+                    .joinToString("، ") { it.name.substringAfterLast('/') }
+                    .take(120)
+                "ذخیرهٔ ${d.saved} فایل تأیید شد؛ ${d.failed} فایل ناموفق: $names"
+            }
+            SessionSettlement.FinishKind.UNCONFIRMED -> {
+                val prefix = if (disconnected) "اتصال قطع شد؛ " else ""
+                "${prefix}ذخیرهٔ ${d.unconfirmed} فایل تأیید نشد"
+            }
+        }
 
     private fun startNextItem(endpointId: String, plan: OutgoingPlan) {
         if (plan.cancelled) return
         if (plan.index >= plan.items.size) {
-            outgoingPlans.remove(endpointId)
-            post { listener.onSendSessionFinished(true, "") }
+            // پایان ارسال پیلودها ≠ پایان نشست: حالا منتظر ack ذخیرهٔ گیرنده می‌مانیم (یافتهٔ ۱)
+            if (plan.payloadsDoneAtMs == 0L) {
+                plan.payloadsDoneAtMs = System.currentTimeMillis()
+                val gen = plan.settleGen + 1
+                plan.settleGen = gen
+                main.postDelayed({
+                    if (plan.settleGen == gen && !plan.cancelled) settle(endpointId, plan)
+                }, SessionSettlement.DEFAULT_ACK_TIMEOUT_MS)
+            }
+            settle(endpointId, plan)
             return
         }
         val meta = plan.items[plan.index]
@@ -535,6 +688,7 @@ class NearbyTransport(context: Context, private val listener: Listener) {
     fun acceptOffer(endpointId: String, sessionId: String) {
         val pending = pendingOffers.remove(endpointId)
         acceptedSessions.add(sessionId)
+        recvSessions[endpointId] = sessionId // مبنای ack ذخیره (یافتهٔ ۱)
         val offsets = JSONObject()
         pending?.second?.forEach { meta ->
             val staged = stagingFor(sessionId, meta.id, meta.name)
@@ -552,6 +706,32 @@ class NearbyTransport(context: Context, private val listener: Listener) {
     fun rejectOffer(endpointId: String, sessionId: String) {
         pendingOffers.remove(endpointId)
         sendControl(endpointId, "offer-reject", sessionId)
+    }
+
+    // ── ack ذخیره به فرستنده (یافتهٔ ۱) ─────────────────────────────
+    // سه وضعیت واقعی: قلم رسید (payload SUCCESS)، هش تأیید شد، ذخیره شد.
+    // فقط «ذخیره شد» یعنی موفقیت نهایی؛ شکست انتشار یا رد کاربر هم ack منفی می‌فرستد.
+
+    /** ذخیرهٔ قلم موفق بود؛ ردیف/سند نهایی شد. */
+    fun ackFileSaved(endpointId: String, fileId: String) =
+        sendFileAck(endpointId, fileId, saved = true, reason = "")
+
+    /** ذخیرهٔ قلم شکست خورد (publish/hash/reject/io/…)؛ دلیل برای دیاگ فرستنده ثبت می‌شود. */
+    fun ackFileFailed(endpointId: String, fileId: String, reason: String) =
+        sendFileAck(endpointId, fileId, saved = false, reason = reason)
+
+    private fun sendFileAck(endpointId: String, fileId: String, saved: Boolean, reason: String) {
+        val sessionId = recvSessions[endpointId] ?: return
+        val msg = JSONObject().apply {
+            put("v", 2)
+            put("type", if (saved) "file-saved" else "file-failed")
+            put("sessionId", sessionId)
+            put("fileId", fileId)
+            if (!saved) put("reason", reason.take(40))
+        }.toString()
+        runCatching {
+            client.sendPayload(endpointId, Payload.fromBytes(msg.toByteArray(Charsets.UTF_8)))
+        }
     }
 
     /** لغو کل انتقال جاری؛ چه فرستنده باشیم چه گیرنده. */
@@ -579,6 +759,28 @@ class NearbyTransport(context: Context, private val listener: Listener) {
             // نشست از سمت گیرنده هم می‌تواند در جریان باشد
             acceptedSessions.clear()
         }
+    }
+
+    // ── یافتهٔ #2: پرس‌وجوی وضعیت برای بازگردانی رابطِ بازسازی‌شده ──
+
+    /** endpointهای متصل فعلی. */
+    fun connectedEndpoints(): Set<String> = connected.toSet()
+
+    /** endpoint دارای ارسال فعال (برنامهٔ ارسال در جریان). */
+    fun activeSendEndpoint(): String? = outgoingPlans.keys.firstOrNull()
+
+    /** آیا دریافت یا پیشنهادی در جریان است؟ (sessionهای خوابیدهٔ ack شمرده نمی‌شوند) */
+    fun hasActiveReceive(): Boolean =
+        incomingPayloadByEndpoint.isNotEmpty() || fileQueues.isNotEmpty() || pendingOffers.isNotEmpty()
+
+    /** snapshot پیشنهادِ در انتظار تصمیم — برای بازسازی دیالوگ پس از بازسازی رابط. */
+    fun pendingOfferSnapshot(): Triple<String, String, List<FileItemMeta>>? =
+        pendingOffers.entries.firstOrNull()?.let { (ep, v) -> Triple(ep, v.first, v.second) }
+
+    /** لغو همهٔ انتقال‌های فعال بدون رابط کاربری (مبدأ: دکمهٔ «لغو» در اعلان سرویس). */
+    fun cancelAllActive() {
+        val eps = (outgoingPlans.keys + incomingPayloadByEndpoint.keys + pendingOffers.keys).toSet()
+        eps.forEach { cancelCurrent(it) }
     }
 
     fun startDiscovery(localName: String) {
@@ -650,5 +852,9 @@ class NearbyTransport(context: Context, private val listener: Listener) {
         private val AVATAR_MAGIC = "AVA1".toByteArray(Charsets.UTF_8)
         const val SERVICE_ID = "com.resano.rasana.m1"
         private val STRATEGY = Strategy.P2P_POINT_TO_POINT
+        /** مهلت پاسخ گیرنده پس از تحویل پیشنهاد (یافتهٔ ۵). */
+        private const val OFFER_GUARD_MS = 120_000L
+        /** اگر رویداد تحویل هرگز نرسید، این‌قدر بعد از sendOffer مهلت کلید می‌خورد. */
+        private const val OFFER_FALLBACK_ARM_MS = 15_000L
     }
 }

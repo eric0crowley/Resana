@@ -15,17 +15,14 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.resano.rasana.MainActivity
 import com.resano.rasana.R
+import com.resano.rasana.transport.TransferHost
 
 /**
  * سرویس پس‌زمینه‌ی انتقال: مالک اعلان ماندگار است تا انتقال با بستن برنامه زنده بماند.
- * اکشن «لغو» از اعلان مستقیم به همان لایه‌ی انتقال می‌رسد که اکتیویتی ثبت کرده است.
+ * اکشن «لغو» از اعلان مستقیم به TransferHost (مالک سطح-فرایند) می‌رسد —
+ * بدون وابستگی به رابط کاربری (یافتهٔ #2).
  */
 class TransferService : Service() {
-
-    object Registry {
-        @Volatile
-        var onCancelRequested: (() -> Unit)? = null
-    }
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -34,7 +31,8 @@ class TransferService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
-            Registry.onCancelRequested?.invoke()
+            // یافتهٔ #2: لغو مستقیم از مالک سطح-فرایند — حتی وقتی رابط کاربری از بین رفته است
+            TransferHost.cancelActiveTransfers()
             stopSelf()
             return START_NOT_STICKY
         }

@@ -139,13 +139,18 @@ import com.resano.rasana.core.Hashing
 import com.resano.rasana.core.PairMode
 import com.resano.rasana.core.PairingFactory
 import com.resano.rasana.core.PairingSession
+import com.resano.rasana.core.ReceiveResult
 import com.resano.rasana.core.Safety
+import com.resano.rasana.core.SaveAttempt
 import com.resano.rasana.engine.MediaStorePublisher
+import com.resano.rasana.engine.Staging
+import com.resano.rasana.engine.StagingJournal
 import com.resano.rasana.engine.TransferService
 import com.resano.rasana.pair.QrCode
 import com.resano.rasana.pair.QrScannerView
 import com.resano.rasana.security.ApkSigner
 import com.resano.rasana.transport.NearbyTransport
+import com.resano.rasana.transport.TransferHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -208,6 +213,19 @@ private data class SelectedItem(
 )
 
 private data class SavedInfo(val uri: Uri, val name: String, val mime: String)
+
+/**
+ * نتیجهٔ ناقص پیمایش پوشه (یافتهٔ ۳): سقف ۲۰۰ قلم، عمق ۱۲ یا خطای دسترسی
+ * بی‌صدا رد نمی‌شود — پیش از افزودن به سبد، تأیید آگاهانهٔ کاربر می‌خواهد.
+ */
+private data class PendingWalk(
+    val items: List<SelectedItem>,
+    val totalSize: Long,
+    val hitLimit: Boolean,
+    val hitDepth: Boolean,
+    val unreadable: List<String>,
+    val walkCompleted: Boolean,
+)
 
 private data class InstalledApp(
     val packageName: String,
@@ -977,6 +995,32 @@ private fun RasanaApp() {
     }
 
     fun publishReceived(meta: FileItemMeta, staged: File, openInstall: Boolean = false) {
+        // مبنای دفترچهٔ «در انتظار ذخیره» (یافتهٔ ۴): نشست گیرنده همین لحظه ثبت می‌شود
+        val recvEp = connectedId
+        val recvSess = recvEp?.let { transport.currentRecvSession(it) }
+        fun journalAwaitingSave() {
+            if (recvSess == null) return
+            StagingJournal.add(context, StagingJournal.Entry(
+                sessionId = recvSess,
+                fileId = meta.id,
+                relPath = meta.name,
+                sizeBytes = meta.sizeBytes,
+                sha256Hex = meta.sha256Hex,
+                mime = meta.mime,
+                savedAtMs = System.currentTimeMillis(),
+                stagedName = meta.name.substringAfterLast('/'),
+            ))
+        }
+        fun journalSaved() {
+            if (recvSess != null) StagingJournal.remove(context, recvSess, meta.id)
+        }
+        // یافتهٔ #7 (گام ۱): مسیر شکست ذخیره — فقط اینجا؛ تصمیم حفظ/حذف استیج با SaveAttempt (هسته)
+        fun onSaveFailed(reason: String, msg: String?) {
+            // ack منفی (یافتهٔ ۱) + دفترچه (یافتهٔ ۴)؛ استیج را SaveAttempt نگه داشته است
+            connectedId?.let { transport.ackFileFailed(it, meta.id, reason) }
+            journalAwaitingSave()
+            status = "خطا در ذخیره فایل: ${msg ?: "خطای ناشناخته"} — نسخهٔ دریافتی موقت نگه داشته شد"
+        }
         // شمارنده‌های دیتای بازی پس از انتشار هر قلم game-data — روی Main صدا زده شود؛
         // true یعنی قلم آخر بود (مبنای به‌روزرسانی savedInfo در شاخهٔ فایل).
         fun onGameDataItemPublished(treeStr: String?, itemName: String): Boolean {
@@ -999,13 +1043,23 @@ private fun RasanaApp() {
                 if (meta.mime == DIRECTORY_MIME) {
                     // پوشهٔ خالی: به‌جای انتشار فایل، مسیر مقصد ساخته می‌شود
                     // F1 (A-04): نشانگر staged فقط پس از موفقیت ساخت پوشه پاک می‌شود؛ شکست ≠ حذف داده
-                    val created = createReceivedDirectory(treeStr, meta.name)
-                    if (created) runCatching { staged.delete() }
+                    // یافتهٔ #7 (گام ۱): تصمیم موفق/شکست ساخت پوشه هم در هسته (SaveAttempt)
+                    val dirAttempt = SaveAttempt.run(staged) {
+                        if (!createReceivedDirectory(treeStr, meta.name)) throw java.io.IOException("ساخت پوشه ناموفق")
+                    }
+                    val created = dirAttempt is SaveAttempt.Result.Saved
                     withContext(Dispatchers.Main) {
                         // F2 (A-06): شمارش/ثبت game-data فقط وقتی پوشه واقعاً ساخته شد (شکست ≠ انتشارِ خیالی)
                         if (created && meta.name.startsWith("game-data/")) {
                             onGameDataItemPublished(treeStr, meta.name)
                         }
+                        // ack ذخیره به فرستنده (یافتهٔ ۱)
+                        connectedId?.let { ep ->
+                            if (created) transport.ackFileSaved(ep, meta.id)
+                            else transport.ackFileFailed(ep, meta.id, "publish")
+                        }
+                        // ساخت پوشه شکست خورد ⇒ در دفترچه ثبت تا با بازشدن برنامه قابل ساخت باشد (یافتهٔ ۴)
+                        if (!created) journalAwaitingSave()
                         status = if (created) "پوشه ساخته شد: ${meta.name}"
                             else "ساخت پوشه ناموفق (دسترسی ذخیره‌سازی کافی نیست): ${meta.name}"
                         if (signerReviews.isEmpty() && receivingDoneFiles >= receivingTotalFiles) {
@@ -1015,13 +1069,23 @@ private fun RasanaApp() {
                     }
                     return@launch
                 }
-                val uri = if (treeStr != null) {
-                    MediaStorePublisher.publishToTree(context, staged, treeStr, meta.name, meta.mime)
-                } else {
-                    MediaStorePublisher.publish(context, staged, meta.name, meta.mime)
+                // یافتهٔ #7 (گام ۱): تصمیم «موفق → حذف استیج / شکست → حفظ + دلیل» در هسته (SaveAttempt)
+                val attempt = SaveAttempt.run(staged) {
+                    if (treeStr != null) {
+                        MediaStorePublisher.publishToTree(context, staged, treeStr, meta.name, meta.mime)
+                    } else {
+                        MediaStorePublisher.publish(context, staged, meta.name, meta.mime)
+                    }
                 }
-                staged.delete()
+                if (attempt is SaveAttempt.Result.Failed) {
+                    withContext(Dispatchers.Main) { onSaveFailed(attempt.reason, attempt.message) }
+                    return@launch
+                }
+                val uri = (attempt as SaveAttempt.Result.Saved).value
                 withContext(Dispatchers.Main) {
+                    // ack ذخیره موفق به فرستنده (یافتهٔ ۱): فقط پس از finalize واقعی ردیف
+                    connectedId?.let { transport.ackFileSaved(it, meta.id) }
+                    journalSaved() // از دفترچهٔ «در انتظار ذخیره» خارج شد (یافتهٔ ۴)
                     val isGameDataFile = meta.name.startsWith("game-data/")
                     val isBundleFile = meta.name.startsWith("app-bundle/")
                     var lastGameDataFile = false
@@ -1064,16 +1128,17 @@ private fun RasanaApp() {
                     }
                 }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    // P0: در شکست انتشار staged حذف نمی‌شود — نسخهٔ سالم برای تلاش مجدد می‌ماند
-                    status = "خطا در ذخیره فایل: ${e.message} — نسخهٔ دریافتی موقت نگه داشته شد"
-                }
+                // خطای غیرمنتظرهٔ خارج از SaveAttempt — همان مسیر شکست (استیج دست‌نخورده می‌ماند)
+                withContext(Dispatchers.Main) { onSaveFailed("publish", e.message) }
             }
         }
     }
 
-    val transport = remember {
-        NearbyTransport(appContext, object : NearbyTransport.Listener {
+    // یافتهٔ #2: transport سطح-فرایند است (TransferHost) — با بازسازی رابط نمی‌میرد؛
+    // اینجا فقط listener موقتِ رابط ساخته می‌شود و در DisposableEffect وصل/جدا می‌شود.
+    val transport = TransferHost.get(appContext)
+    val uiListener = remember {
+        object : NearbyTransport.Listener {
             override fun onPeerFound(endpointId: String, name: String) {
                 peers[endpointId] = name
             }
@@ -1188,12 +1253,25 @@ private fun RasanaApp() {
                 TransferService.stop(appContext)
                 if (!success) logDiag(message.ifBlank { "ارسال ناموفق بود" })
                 status = when {
-                    success -> if (wasUpdate) "آپدیت رسانا فرستاده شد" else "ارسال کامل شد"
+                    // یافتهٔ ۱: پیام تسویه (ذخیرهٔ تأییدشده/ناقص/تأییدنشده) جایگزین «ارسال کامل شد» کور می‌شود
+                    success -> if (wasUpdate) "آپدیت رسانا فرستاده شد"
+                        else message.ifBlank { "ارسال کامل شد" }
                     message.isBlank() -> "ارسال ناموفق بود"
                     else -> message
                 }
                 if (success) {
                     selectedItems.clear()
+                }
+            }
+
+            /** شمارندهٔ زندهٔ «ارسال شد / ذخیره شد» حین تسویه (یافتهٔ ۱). */
+            override fun onFileSaveResult(savedCount: Int, failedCount: Int, totalCount: Int) {
+                phaseText = buildString {
+                    append("تأیید ذخیره: ")
+                    append(faDigits(savedCount.toString()))
+                    append(" از ")
+                    append(faDigits(totalCount.toString()))
+                    if (failedCount > 0) append(" · ${faDigits(failedCount.toString())} ناموفق")
                 }
             }
 
@@ -1207,17 +1285,30 @@ private fun RasanaApp() {
                 )
             }
 
-            override fun onReceiveFinished(meta: FileItemMeta, staged: File, verified: Boolean) {
+            override fun onReceiveFinished(meta: FileItemMeta, staged: File, result: ReceiveResult) {
                 receivingDoneFiles += 1
-                if (!verified) {
+                if (!result.verified) {
+                    // یافتهٔ ۸: نوع خطا تا رابط حفظ می‌شود — «ناقص»، «بیش از حد» و «هش خراب» جدا گزارش می‌شوند
+                    val reason = when {
+                        result.overflow -> "حجم بیش از حد اعلام‌شده بود"
+                        result.transferred < meta.sizeBytes ->
+                            "ناقص رسید (${formatSize(result.transferred)} از ${formatSize(meta.sizeBytes)})"
+                        else -> "هش تطبیق نکرد"
+                    }
+                    val ackReason = when {
+                        result.overflow -> "overflow"
+                        result.transferred < meta.sizeBytes -> "truncated"
+                        else -> "hash"
+                    }
                     runCatching { staged.delete() }
+                    connectedId?.let { transport.ackFileFailed(it, meta.id, ackReason) }
                     history.add(0, HistoryEntry(
                         title = meta.name.substringAfterLast('/'),
-                        subtitle = "دریافت ناموفق · هش تطبیق نکرد",
+                        subtitle = "دریافت ناموفق · $reason",
                         outgoing = false, sizeBytes = meta.sizeBytes, peerName = connectedName
                     ))
                     persistHistory()
-                    status = "فایل «${meta.name.substringAfterLast('/')}» به‌خاطر عدم تطابق هش ذخیره نشد"
+                    status = "فایل «${meta.name.substringAfterLast('/')}» ذخیره نشد: $reason"
                     if (receivingDoneFiles >= receivingTotalFiles) {
                         transferActive = false
                         TransferService.stop(appContext)
@@ -1246,6 +1337,22 @@ private fun RasanaApp() {
                         signerMatchesInstalled = matches,
                         packageName = pkg
                     ))
+                    // APK پشت دیالوگ بازبینی می‌ماند؛ اگر برنامه بسته شود، دفترچه نجاتش می‌دهد (یافتهٔ ۴)
+                    run {
+                        val reviewSess = connectedId?.let { transport.currentRecvSession(it) }
+                        if (reviewSess != null) {
+                            StagingJournal.add(context, StagingJournal.Entry(
+                                sessionId = reviewSess,
+                                fileId = meta.id,
+                                relPath = meta.name,
+                                sizeBytes = meta.sizeBytes,
+                                sha256Hex = meta.sha256Hex,
+                                mime = meta.mime,
+                                savedAtMs = System.currentTimeMillis(),
+                                stagedName = meta.name.substringAfterLast('/'),
+                            ))
+                        }
+                    }
                     if (receivingDoneFiles >= receivingTotalFiles) transferActive = false
                 } else {
                     publishReceived(meta, staged)
@@ -1314,7 +1421,7 @@ private fun RasanaApp() {
                     TransferService.stop(appContext)
                 }
             }
-        })
+        }
     }
     /** اگر طرف مقابل نسخه‌ی قدیمی‌تری دارد (یا نسخه‌اش پس از اتصال اعلام نشد و قدیمی به نظر می‌رسد)،
      *  نسخه‌ی فعلی رسانا را خودکار به‌صورت یک پیشنهاد آپدیت می‌فرستد. */
@@ -1385,6 +1492,21 @@ private fun RasanaApp() {
         maybeSendUpdate(ep)
     }
 
+    // ── یافتهٔ ۴: فایل‌های «در انتظار ذخیره» از بازهای قبلی برنامه ──
+    var pendingSaves by remember { mutableStateOf<List<StagingJournal.Entry>?>(null) }
+
+    // با بازشدن برنامه، فایل‌های در انتظار ذخیره بازیابی می‌شوند؛
+    // پاک‌سازی کهنگی بر اساس زمان ثبت (۷ روز) است، نه mtime پوشه.
+    LaunchedEffect(Unit) {
+        val pending = withContext(Dispatchers.IO) {
+            runCatching { StagingJournal.prune(appContext) }
+            StagingJournal.list(appContext).filter {
+                Staging.pathFor(appContext, it.sessionId, it.fileId, it.relPath, createDirs = false).exists()
+            }
+        }
+        if (pending.isNotEmpty()) pendingSaves = pending
+    }
+
     DisposableEffect(Unit) {
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -1395,19 +1517,38 @@ private fun RasanaApp() {
         onDispose { runCatching { (context as? ComponentActivity)?.lifecycle?.removeObserver(obs) } }
     }
 
-    DisposableEffect(transport) {
-        TransferService.Registry.onCancelRequested = {
-            connectedId?.let { transport.cancelCurrent(it) }
-            sending = false
-            transferActive = false
-            resetProgress()
+    // یافتهٔ #2: رابط فقط نظاره‌گر است — وصل/جدا کردن listener بدون shutdown؛
+    // لغو اعلان دیگر به رابط وابسته نیست (TransferHost از سرویس مستقیم لغو می‌کند).
+    DisposableEffect(transport, uiListener) {
+        TransferHost.attach(uiListener)
+        // بازگردانی وضعیت پس از بازسازی رابط: نشستِ جاری بدون «نشست تکراری» ادامه می‌یابد؛
+        // اعداد پیشرفت با اولین رویداد بعدی تازه می‌شوند.
+        val activeSend = transport.activeSendEndpoint()
+        val activeRecv = transport.hasActiveReceive()
+        val live = activeSend ?: transport.connectedEndpoints().firstOrNull()
+        if (live != null && connectedId == null) {
+            connectedId = live
+            connectedName = peers[live] ?: connectedName.ifBlank { "گیرنده" }
+        }
+        if (activeSend != null) {
+            sending = true
+            transferActive = true
+            phaseText = "ادامهٔ ارسال…"
+        }
+        if (activeRecv) transferActive = true
+        if (pendingOffer == null) {
+            transport.pendingOfferSnapshot()?.let { (ep, sess, items) ->
+                pendingOffer = BasketOffer(ep, sess, items)
+                receivingTotalFiles = items.size
+                transferActive = true
+                phaseText = "پیشنهاد دریافت ${faDigits(items.size.toString())} فایل"
+            }
+        }
+        if (activeSend == null && !activeRecv && transport.pendingOfferSnapshot() == null) {
+            // رویداد پایان در بازهٔ وصل‌نشدن رابط گم رفته باشد، اعلان بی‌جا نماند (stop روی سرویس خاموش بی‌خطر است)
             TransferService.stop(appContext)
-            status = "انتقال لغو شد"
         }
-        onDispose {
-            TransferService.Registry.onCancelRequested = null
-            transport.shutdown()
-        }
+        onDispose { TransferHost.detach(uiListener) }
     }
 
     fun cancelCurrentTransfer() {
@@ -1712,21 +1853,30 @@ private fun RasanaApp() {
         }
     }
 
+    // ── یافتهٔ ۳: پیمایش صادقانه — سقف/عمق/خطای دسترسی بی‌صدا رد نمی‌شود ──
+    var pendingWalk by remember { mutableStateOf<PendingWalk?>(null) }
+
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 val collected = mutableListOf<SelectedItem>()
                 var totalSize = 0L
+                var hitLimit = false
+                var hitDepth = false
+                val unreadable = mutableListOf<String>()
                 // پیمایش با فهرست از‌پیش‌خوانده‌شده: هر پوشه دقیقاً یک‌بار listFiles می‌شود.
                 // پوشهٔ خالی به‌صورت قلم ویژه (DIRECTORY_MIME، صفربایت) ثبت می‌شود تا گیرنده بازسازی‌اش کند؛
                 // سقف عمق ۱۲ مانع چرخهٔ symlink احتمالیِ درخت میزبان می‌شود (DocumentFile وضعیت لینک را معلوم نمی‌کند).
+                // پوشهٔ بدون دسترسی خوانده نمی‌شود و «خالی» جعل نمی‌شود (یافتهٔ ۳).
                 fun walk(children: Array<DocumentFile>, prefix: String, depth: Int) {
-                    if (collected.size >= 200 || depth > 12) return
+                    if (collected.size >= 200) { hitLimit = true; return }
+                    if (depth > 12) { hitDepth = true; return }
                     children.forEach { child ->
-                        if (collected.size >= 200) return
+                        if (collected.size >= 200) { hitLimit = true; return@forEach }
                         val childName = Safety.sanitizeDisplayName(child.name ?: "file")
                         val rel = if (prefix.isBlank()) childName else "$prefix/$childName"
                         if (child.isDirectory) {
+                            if (!child.canRead()) { unreadable.add(rel); return@forEach }
                             val kids = child.listFiles()
                             if (kids.isEmpty()) {
                                 collected.add(SelectedItem(
@@ -1751,20 +1901,204 @@ private fun RasanaApp() {
                         }
                     }
                 }
-                runCatching {
+                val walkCompleted = runCatching {
                     val root = DocumentFile.fromTreeUri(context, uri)
-                    if (root != null) walk(root.listFiles(), "", 0)
-                }
+                    if (root == null || !root.canRead()) false
+                    else { walk(root.listFiles(), "", 0); true }
+                }.getOrDefault(false)
                 withContext(Dispatchers.Main) {
-                    if (collected.isEmpty()) {
-                        status = "در این پوشه فایلی پیدا نشد"
-                    } else {
-                        collected.forEach { addSelection(it) }
-                        status = "${faDigits(collected.size.toString())} قلم از پوشه به سبد اضافه شد · ${formatSize(totalSize)}"
+                    when {
+                        collected.isEmpty() && !walkCompleted ->
+                            status = "پوشه باز نشد یا قابل خواندن نیست (دسترسی کافی نیست)"
+                        collected.isEmpty() ->
+                            status = "در این پوشه فایلی پیدا نشد"
+                        // نقص پیمایش ⇒ تأیید آگاهانه؛ هیچ انتخاب ناقصی «کامل» معرفی نمی‌شود
+                        hitLimit || hitDepth || unreadable.isNotEmpty() || !walkCompleted ->
+                            pendingWalk = PendingWalk(
+                                items = collected.toList(),
+                                totalSize = totalSize,
+                                hitLimit = hitLimit,
+                                hitDepth = hitDepth,
+                                unreadable = unreadable.toList(),
+                                walkCompleted = walkCompleted,
+                            )
+                        else -> {
+                            collected.forEach { addSelection(it) }
+                            status = "${faDigits(collected.size.toString())} قلم از پوشه به سبد اضافه شد · ${formatSize(totalSize)}"
+                        }
                     }
                 }
             }
         }
+    }
+
+    // دیالوگ تأیید انتخاب ناقص (یافتهٔ ۳)
+    pendingWalk?.let { pw ->
+        AlertDialog(
+            onDismissRequest = { pendingWalk = null },
+            containerColor = Color(0xFF171E3D),
+            title = { Text("پوشه ناقص خوانده شد", color = OnBg, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column {
+                    Text(
+                        "${faDigits(pw.items.size.toString())} قلم · ${formatSize(pw.totalSize)} خوانده شد",
+                        color = OnBg, fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    val bullets = buildList {
+                        if (pw.hitLimit) add("سقف ${faDigits("200")} قلم پیمایش تمام شد؛ بقیهٔ فایل‌ها جا ماندند")
+                        if (pw.hitDepth) add("عمق بیش از ${faDigits("12")} پوشه رد شد")
+                        if (pw.unreadable.isNotEmpty())
+                            add("${faDigits(pw.unreadable.size.toString())} پوشه قابل خواندن نبود: ${pw.unreadable.take(3).joinToString("، ")}")
+                        if (!pw.walkCompleted) add("پیمایش ناتمام ماند (خطای دسترسی)")
+                    }
+                    bullets.forEach { b ->
+                        Text("• $b", color = Amber, fontSize = 12.sp, modifier = Modifier.padding(vertical = 2.dp))
+                    }
+                    Text(
+                        "این انتخاب کامل نیست؛ با ادامه فقط همین ${faDigits(pw.items.size.toString())} قلم به سبد می‌رود.",
+                        color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pw.items.forEach { addSelection(it) }
+                        status = buildString {
+                            append(faDigits(pw.items.size.toString()))
+                            append(" قلم (ناقص) به سبد اضافه شد · ")
+                            append(formatSize(pw.totalSize))
+                            if (pw.unreadable.isNotEmpty()) {
+                                append(" · ")
+                                append(faDigits(pw.unreadable.size.toString()))
+                                append(" پوشه خوانده نشد")
+                            }
+                        }
+                        pendingWalk = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Purple, contentColor = Color.White),
+                    shape = RoundedCornerShape(16.dp)
+                ) { Text("افزودن همین‌ها", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingWalk = null; status = "افزودن پوشه لغو شد" }) {
+                    Text("انصراف", color = Muted)
+                }
+            }
+        )
+    }
+
+    // ── یافتهٔ ۴: بازیابی ذخیره بدون اتصال به فرستنده ──
+    fun dismissPendingSave(e: StagingJournal.Entry) {
+        StagingJournal.remove(appContext, e.sessionId, e.fileId)
+        val rest = pendingSaves.orEmpty().filterNot { it.key == e.key }
+        pendingSaves = if (rest.isEmpty()) null else rest
+    }
+
+    fun savePendingSave(e: StagingJournal.Entry) {
+        val staged = Staging.pathFor(appContext, e.sessionId, e.fileId, e.relPath)
+        if (!staged.exists()) {
+            dismissPendingSave(e)
+            status = "فایل موقت دیگر وجود ندارد؛ از فهرست حذف شد"
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            try {
+                if (e.mime == DIRECTORY_MIME) {
+                    val ok = createReceivedDirectory(receiveTree, e.relPath)
+                    withContext(Dispatchers.Main) {
+                        if (ok) {
+                            runCatching { staged.delete() }
+                            dismissPendingSave(e)
+                            status = "پوشه ساخته شد: ${e.relPath}"
+                        } else {
+                            status = "ساخت پوشه ناموفق (دسترسی ذخیره‌سازی کافی نیست)"
+                        }
+                    }
+                } else {
+                    // یافتهٔ #7 (گام ۱): تلاش مجدد هم از تصمیم مشترک هسته می‌گذرد (SaveAttempt)
+                    val attempt = SaveAttempt.run(staged) {
+                        receiveTree?.let {
+                            MediaStorePublisher.publishToTree(context, staged, it, e.relPath, e.mime)
+                        } ?: MediaStorePublisher.publish(context, staged, e.relPath, e.mime)
+                    }
+                    if (attempt is SaveAttempt.Result.Failed) {
+                        withContext(Dispatchers.Main) {
+                            status = "خطا در ذخیره: ${attempt.message} — فایل موقت نگه داشته شد"
+                        }
+                        return@launch
+                    }
+                    val uri = (attempt as SaveAttempt.Result.Saved).value
+                    withContext(Dispatchers.Main) {
+                        dismissPendingSave(e)
+                        history.add(0, HistoryEntry(
+                            title = e.relPath.substringAfterLast('/'),
+                            subtitle = "ذخیره شد (تلاش مجدد) · ${formatSize(e.sizeBytes)}",
+                            outgoing = false, sizeBytes = e.sizeBytes,
+                            peerName = "—", savedUri = uri.toString()
+                        ))
+                        persistHistory()
+                        status = "ذخیره شد: ${e.relPath}"
+                    }
+                }
+            } catch (ex: Exception) {
+                withContext(Dispatchers.Main) {
+                    status = "خطا در ذخیره: ${ex.message} — فایل موقت نگه داشته شد"
+                }
+            }
+        }
+    }
+
+    fun deletePendingSave(e: StagingJournal.Entry) {
+        runCatching { Staging.pathFor(appContext, e.sessionId, e.fileId, e.relPath, createDirs = false).delete() }
+        dismissPendingSave(e)
+        status = "از فهرست در انتظار ذخیره حذف شد"
+    }
+
+    pendingSaves?.takeIf { it.isNotEmpty() }?.let { entries ->
+        AlertDialog(
+            onDismissRequest = { pendingSaves = null },
+            containerColor = Color(0xFF171E3D),
+            title = { Text("فایل‌های در انتظار ذخیره", color = OnBg, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column {
+                    Text(
+                        "${faDigits(entries.size.toString())} قلم دریافتی ذخیره نشد. بدون اتصال به گوشی مقابل می‌توانی ذخیره‌اش کنی.",
+                        color = Muted, fontSize = 12.sp
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                        items(entries) { e ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        e.stagedName, color = OnBg, fontSize = 13.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "${formatSize(e.sizeBytes)} · ${if (e.mime == DIRECTORY_MIME) "پوشهٔ خالی" else "فایل"}",
+                                        color = Muted, fontSize = 11.sp
+                                    )
+                                }
+                                TextButton(onClick = { savePendingSave(e) }) {
+                                    Text("ذخیره", color = Teal, fontWeight = FontWeight.Bold)
+                                }
+                                TextButton(onClick = { deletePendingSave(e) }) {
+                                    Text("حذف", color = Danger)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingSaves = null }) { Text("بعداً", color = Muted) }
+            }
+        )
     }
 
     fun loadMusic() {
@@ -2049,6 +2383,57 @@ private fun RasanaApp() {
         }
     }
 
+    /** یافتهٔ #7 (گام ۱): هش‌گیری سبد — منطق آماده‌سازی جدا از ارسال تا بازبینی‌پذیر باشد. */
+    suspend fun hashBasket(items: List<SelectedItem>): Pair<List<FileItemMeta>, Map<String, () -> java.io.InputStream>> {
+        val metas = mutableListOf<FileItemMeta>()
+        val openers = mutableMapOf<String, () -> java.io.InputStream>()
+        items.forEachIndexed { index, item ->
+            withContext(Dispatchers.Main) {
+                sending = true
+                transferActive = true
+                phaseText = "آماده‌سازی ${faDigits((index + 1).toString())} از ${faDigits(items.size.toString())}: ${item.relativePath ?: item.name}"
+                progressTotal = item.size
+                progressBytes = 0L
+                status = ""
+            }
+            // قلم پوشهٔ خالی: صفربایت و هش خالی — بدون خواندن (URI پوشه قابل‌بازکردن نیست)
+            val isDirMarker = item.mime == DIRECTORY_MIME
+            val (sha, counted) = if (isDirMarker) {
+                Hashing.sha256Hex(ByteArray(0)) to 0L
+            } else {
+                sha256OfUri(context, item.uri) { done ->
+                    progressBytes = done
+                    if (item.size > 0) progressPercent = ((done * 100) / item.size).toInt().coerceIn(0, 100)
+                }
+            }
+            val size = if (isDirMarker) 0L else if (item.size > 0) item.size else counted
+            val mime = when {
+                item.mime.isNotBlank() && item.mime != "*/*" -> item.mime
+                else -> context.contentResolver.getType(item.uri) ?: "application/octet-stream"
+            }
+            val display = item.relativePath ?: Safety.sanitizeDisplayName(item.name)
+            val meta = FileItemMeta(
+                id = "f${index + 1}",
+                name = display,
+                sizeBytes = size,
+                sha256Hex = sha,
+                mime = mime
+            )
+            metas.add(meta)
+            val opener: () -> java.io.InputStream = if (isDirMarker) {
+                { java.io.ByteArrayInputStream(ByteArray(0)) }
+            } else {
+                {
+                    context.contentResolver.openInputStream(item.uri)
+                        ?: throw IllegalStateException("openInputStream failed")
+                }
+            }
+            openers[meta.id] = opener
+        }
+        return metas to openers
+    }
+
+    /** یافتهٔ #7 (گام ۱): هماهنگ‌سازی ارسال — هش در hashBasket، پیشنهاد از طریق transport. */
     fun startSend() {
         if (sending) return
         val items = selectedItems.toList()
@@ -2067,51 +2452,7 @@ private fun RasanaApp() {
         sending = true
         scope.launch(Dispatchers.IO) {
             try {
-                val metas = mutableListOf<FileItemMeta>()
-                val openers = mutableMapOf<String, () -> java.io.InputStream>()
-                items.forEachIndexed { index, item ->
-                    withContext(Dispatchers.Main) {
-                        sending = true
-                        transferActive = true
-                        phaseText = "آماده‌سازی ${faDigits((index + 1).toString())} از ${faDigits(items.size.toString())}: ${item.relativePath ?: item.name}"
-                        progressTotal = item.size
-                        progressBytes = 0L
-                        status = ""
-                    }
-                    // قلم پوشهٔ خالی: صفربایت و هش خالی — بدون خواندن (URI پوشه قابل‌بازکردن نیست)
-                    val isDirMarker = item.mime == DIRECTORY_MIME
-                    val (sha, counted) = if (isDirMarker) {
-                        Hashing.sha256Hex(ByteArray(0)) to 0L
-                    } else {
-                        sha256OfUri(context, item.uri) { done ->
-                            progressBytes = done
-                            if (item.size > 0) progressPercent = ((done * 100) / item.size).toInt().coerceIn(0, 100)
-                        }
-                    }
-                    val size = if (isDirMarker) 0L else if (item.size > 0) item.size else counted
-                    val mime = when {
-                        item.mime.isNotBlank() && item.mime != "*/*" -> item.mime
-                        else -> context.contentResolver.getType(item.uri) ?: "application/octet-stream"
-                    }
-                    val display = item.relativePath ?: Safety.sanitizeDisplayName(item.name)
-                    val meta = FileItemMeta(
-                        id = "f${index + 1}",
-                        name = display,
-                        sizeBytes = size,
-                        sha256Hex = sha,
-                        mime = mime
-                    )
-                    metas.add(meta)
-                    val opener: () -> java.io.InputStream = if (isDirMarker) {
-                        { java.io.ByteArrayInputStream(ByteArray(0)) }
-                    } else {
-                        {
-                            context.contentResolver.openInputStream(item.uri)
-                                ?: throw IllegalStateException("openInputStream failed")
-                        }
-                    }
-                    openers[meta.id] = opener
-                }
+                val (metas, openers) = hashBasket(items)
                 withContext(Dispatchers.Main) {
                     resetProgress()
                     phaseText = "پیشنهاد ارسال ${faDigits(metas.size.toString())} فایل فرستاده شد؛ منتظر تأیید گیرنده…"
@@ -3313,12 +3654,22 @@ private fun RasanaApp() {
                         color = OnBg, fontWeight = FontWeight.Bold
                     )
                     LazyColumn(Modifier.heightIn(max = 300.dp).padding(top = 10.dp)) {
+                        // یافتهٔ ۹: فایل‌های هم‌نامِ پوشه‌های متفاوت باید پیش از پذیرش قابل تفکیک باشند
+                        val nameCounts = po.items.groupingBy { it.name.substringAfterLast('/') }.eachCount()
                         items(regularItems) { meta ->
+                            val baseName = meta.name.substringAfterLast('/')
+                            val parentPath = meta.name.substringBeforeLast('/', "")
+                            val isDuplicate = (nameCounts[baseName] ?: 0) > 1
                             Row(
                                 Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalAlignment = Alignment.Top
                             ) {
-                                Text(meta.name.substringAfterLast('/'), color = OnBg, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                Column(Modifier.weight(1f)) {
+                                    Text(baseName, color = OnBg, fontSize = 13.sp)
+                                    if (isDuplicate && parentPath.isNotBlank()) {
+                                        Text("در: $parentPath", color = Muted, fontSize = 11.sp)
+                                    }
+                                }
                                 Text(formatSize(meta.sizeBytes), color = Muted, fontSize = 12.sp)
                             }
                         }
@@ -3806,6 +4157,11 @@ private fun RasanaApp() {
                                 o.staged.delete()
                                 withContext(Dispatchers.Main) {
                                     signerReviews.removeAt(0)
+                                    // ack ذخیره موفق (یافتهٔ ۱) + خروج از دفترچهٔ در انتظار ذخیره (یافتهٔ ۴)
+                                    transport.ackFileSaved(o.endpointId, o.meta.id)
+                                    transport.currentRecvSession(o.endpointId)?.let { sess ->
+                                        StagingJournal.remove(appContext, sess, o.meta.id)
+                                    }
                                     history.add(
                                         0,
                                         HistoryEntry(
@@ -3829,6 +4185,8 @@ private fun RasanaApp() {
                             } catch (e: Exception) {
                                 withContext(Dispatchers.Main) {
                                     // P0: شکست انتشار ≠ حذف داده؛ قلم در صف می‌ماند تا «پذیرفتن و ذخیره» دوباره تلاش کند
+                                    // ack منفی (یافتهٔ ۱): فرستنده منتظر نماند
+                                    transport.ackFileFailed(o.endpointId, o.meta.id, "publish")
                                     status = "خطا در ذخیره: ${e.message} — برای تلاش مجدد «پذیرفتن و ذخیره» را بزن"
                                 }
                             } finally {
@@ -3850,6 +4208,12 @@ private fun RasanaApp() {
                 TextButton(onClick = {
                     if (publishInFlight.value) return@TextButton // F3: لغو حین انتشار مجاز نیست
                     runCatching { o.staged.delete() }
+                    // ack رد کاربر (یافتهٔ ۱): فرستنده بداند این قلم هرگز ذخیره نشد
+                    transport.ackFileFailed(o.endpointId, o.meta.id, "reject")
+                    // از دفترچهٔ در انتظار ذخیره هم خارج شد (یافتهٔ ۴)
+                    transport.currentRecvSession(o.endpointId)?.let { sess ->
+                        StagingJournal.remove(appContext, sess, o.meta.id)
+                    }
                     signerReviews.removeAt(0)
                     if (signerReviews.isEmpty() && receivingDoneFiles >= receivingTotalFiles) {
                         transferActive = false
