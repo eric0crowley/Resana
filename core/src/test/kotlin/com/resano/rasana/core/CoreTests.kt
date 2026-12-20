@@ -708,6 +708,38 @@ fun main(args: Array<String>) {
         checkEq(empty.receivedChunkCount, 0, "empty state → zero received")
     }
 
+    /* ── جریان ذخیره بدون Activity (یافتهٔ #7 — معیار پذیرش) ── */
+    runGroup("save-attempt-flow") {
+        val dir = Files.createTempDirectory("rasana-flow").toFile()
+        try {
+            val data = ByteArray(4096) { 42 }
+            val meta = FileItemMeta("f1", "doc/report.bin", data.size.toLong(), Hashing.sha256Hex(data))
+            val staged = File(dir, "report.bin")
+            // (۱) دریافت + تأیید هش — receiveToStaged همان مرحلهٔ تأیید است
+            val rr = receiveToStaged(java.io.ByteArrayInputStream(data), staged, data.size.toLong(), meta.sha256Hex)
+            check(rr.verified && staged.exists(), "receive + confirm verified (got=$rr)")
+            // (۲) شکست ذخیره → استیج سالم می‌ماند + دلیل ack = publish
+            val fail1 = SaveAttempt.run(staged) { throw java.io.IOException("disk full") }
+            check(fail1 is SaveAttempt.Result.Failed && fail1.reason == "publish" && fail1.stagedRetained,
+                "save failure keeps staged with publish reason (got=$fail1)")
+            check(staged.exists() && staged.length() == data.size.toLong(), "staged bytes intact after failure")
+            // (۳) تلاش مجدد با انتشار سالم → موفق + حذف استیج
+            val ok = SaveAttempt.run(staged) { "content://saved/1" }
+            check(ok is SaveAttempt.Result.Saved && ok.value == "content://saved/1", "retry succeeds (got=$ok)")
+            check(!staged.exists(), "staged removed only after success")
+            // (۴) تلاش روی استیجِ حذف‌شده → شکست صادقانه با retained=false
+            val gone = SaveAttempt.run(staged) { throw java.io.IOException("missing") }
+            check(gone is SaveAttempt.Result.Failed && !gone.stagedRetained,
+                "missing staged reported honestly (got=$gone)")
+            // (۵) مسیر پوشهٔ خالی: شکست ساخت → حفظ نشانگر استیج
+            val marker = File(dir, "emptydir.marker").apply { writeBytes(ByteArray(0)) }
+            val dirFail = SaveAttempt.run(marker) { throw java.io.IOException("permission denied") }
+            check(dirFail is SaveAttempt.Result.Failed && marker.exists(), "directory failure keeps staged marker")
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     // ── جمع‌بندی گزارش (یافتهٔ ۱۰): نتیجهٔ هر گروه + لیست شکست‌ها + exit code صادق ──
     println()
     groupResults.forEach { (n, ok) -> println(if (ok) "GROUP OK   - $n" else "GROUP FAIL - $n") }

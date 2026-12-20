@@ -141,6 +141,7 @@ import com.resano.rasana.core.PairingFactory
 import com.resano.rasana.core.PairingSession
 import com.resano.rasana.core.ReceiveResult
 import com.resano.rasana.core.Safety
+import com.resano.rasana.core.SaveAttempt
 import com.resano.rasana.engine.MediaStorePublisher
 import com.resano.rasana.engine.Staging
 import com.resano.rasana.engine.StagingJournal
@@ -1013,6 +1014,13 @@ private fun RasanaApp() {
         fun journalSaved() {
             if (recvSess != null) StagingJournal.remove(context, recvSess, meta.id)
         }
+        // یافتهٔ #7 (گام ۱): مسیر شکست ذخیره — فقط اینجا؛ تصمیم حفظ/حذف استیج با SaveAttempt (هسته)
+        fun onSaveFailed(reason: String, msg: String?) {
+            // ack منفی (یافتهٔ ۱) + دفترچه (یافتهٔ ۴)؛ استیج را SaveAttempt نگه داشته است
+            connectedId?.let { transport.ackFileFailed(it, meta.id, reason) }
+            journalAwaitingSave()
+            status = "خطا در ذخیره فایل: ${msg ?: "خطای ناشناخته"} — نسخهٔ دریافتی موقت نگه داشته شد"
+        }
         // شمارنده‌های دیتای بازی پس از انتشار هر قلم game-data — روی Main صدا زده شود؛
         // true یعنی قلم آخر بود (مبنای به‌روزرسانی savedInfo در شاخهٔ فایل).
         fun onGameDataItemPublished(treeStr: String?, itemName: String): Boolean {
@@ -1035,8 +1043,11 @@ private fun RasanaApp() {
                 if (meta.mime == DIRECTORY_MIME) {
                     // پوشهٔ خالی: به‌جای انتشار فایل، مسیر مقصد ساخته می‌شود
                     // F1 (A-04): نشانگر staged فقط پس از موفقیت ساخت پوشه پاک می‌شود؛ شکست ≠ حذف داده
-                    val created = createReceivedDirectory(treeStr, meta.name)
-                    if (created) runCatching { staged.delete() }
+                    // یافتهٔ #7 (گام ۱): تصمیم موفق/شکست ساخت پوشه هم در هسته (SaveAttempt)
+                    val dirAttempt = SaveAttempt.run(staged) {
+                        if (!createReceivedDirectory(treeStr, meta.name)) throw java.io.IOException("ساخت پوشه ناموفق")
+                    }
+                    val created = dirAttempt is SaveAttempt.Result.Saved
                     withContext(Dispatchers.Main) {
                         // F2 (A-06): شمارش/ثبت game-data فقط وقتی پوشه واقعاً ساخته شد (شکست ≠ انتشارِ خیالی)
                         if (created && meta.name.startsWith("game-data/")) {
@@ -1058,12 +1069,19 @@ private fun RasanaApp() {
                     }
                     return@launch
                 }
-                val uri = if (treeStr != null) {
-                    MediaStorePublisher.publishToTree(context, staged, treeStr, meta.name, meta.mime)
-                } else {
-                    MediaStorePublisher.publish(context, staged, meta.name, meta.mime)
+                // یافتهٔ #7 (گام ۱): تصمیم «موفق → حذف استیج / شکست → حفظ + دلیل» در هسته (SaveAttempt)
+                val attempt = SaveAttempt.run(staged) {
+                    if (treeStr != null) {
+                        MediaStorePublisher.publishToTree(context, staged, treeStr, meta.name, meta.mime)
+                    } else {
+                        MediaStorePublisher.publish(context, staged, meta.name, meta.mime)
+                    }
                 }
-                staged.delete()
+                if (attempt is SaveAttempt.Result.Failed) {
+                    withContext(Dispatchers.Main) { onSaveFailed(attempt.reason, attempt.message) }
+                    return@launch
+                }
+                val uri = (attempt as SaveAttempt.Result.Saved).value
                 withContext(Dispatchers.Main) {
                     // ack ذخیره موفق به فرستنده (یافتهٔ ۱): فقط پس از finalize واقعی ردیف
                     connectedId?.let { transport.ackFileSaved(it, meta.id) }
@@ -1110,14 +1128,8 @@ private fun RasanaApp() {
                     }
                 }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    // P0: در شکست انتشار staged حذف نمی‌شود — نسخهٔ سالم برای تلاش مجدد می‌ماند
-                    // ack منفی (یافتهٔ ۱): فرستنده بداند ذخیرهٔ این قلم موفق نبود
-                    connectedId?.let { transport.ackFileFailed(it, meta.id, "publish") }
-                    // ثبت در دفترچه تا بازشدن بعدی برنامه بدون اتصال قابل ذخیره باشد (یافتهٔ ۴)
-                    journalAwaitingSave()
-                    status = "خطا در ذخیره فایل: ${e.message} — نسخهٔ دریافتی موقت نگه داشته شد"
-                }
+                // خطای غیرمنتظرهٔ خارج از SaveAttempt — همان مسیر شکست (استیج دست‌نخورده می‌ماند)
+                withContext(Dispatchers.Main) { onSaveFailed("publish", e.message) }
             }
         }
     }
@@ -2005,10 +2017,19 @@ private fun RasanaApp() {
                         }
                     }
                 } else {
-                    val uri = receiveTree?.let {
-                        MediaStorePublisher.publishToTree(context, staged, it, e.relPath, e.mime)
-                    } ?: MediaStorePublisher.publish(context, staged, e.relPath, e.mime)
-                    staged.delete()
+                    // یافتهٔ #7 (گام ۱): تلاش مجدد هم از تصمیم مشترک هسته می‌گذرد (SaveAttempt)
+                    val attempt = SaveAttempt.run(staged) {
+                        receiveTree?.let {
+                            MediaStorePublisher.publishToTree(context, staged, it, e.relPath, e.mime)
+                        } ?: MediaStorePublisher.publish(context, staged, e.relPath, e.mime)
+                    }
+                    if (attempt is SaveAttempt.Result.Failed) {
+                        withContext(Dispatchers.Main) {
+                            status = "خطا در ذخیره: ${attempt.message} — فایل موقت نگه داشته شد"
+                        }
+                        return@launch
+                    }
+                    val uri = (attempt as SaveAttempt.Result.Saved).value
                     withContext(Dispatchers.Main) {
                         dismissPendingSave(e)
                         history.add(0, HistoryEntry(
@@ -2362,6 +2383,57 @@ private fun RasanaApp() {
         }
     }
 
+    /** یافتهٔ #7 (گام ۱): هش‌گیری سبد — منطق آماده‌سازی جدا از ارسال تا بازبینی‌پذیر باشد. */
+    suspend fun hashBasket(items: List<SelectedItem>): Pair<List<FileItemMeta>, Map<String, () -> java.io.InputStream>> {
+        val metas = mutableListOf<FileItemMeta>()
+        val openers = mutableMapOf<String, () -> java.io.InputStream>()
+        items.forEachIndexed { index, item ->
+            withContext(Dispatchers.Main) {
+                sending = true
+                transferActive = true
+                phaseText = "آماده‌سازی ${faDigits((index + 1).toString())} از ${faDigits(items.size.toString())}: ${item.relativePath ?: item.name}"
+                progressTotal = item.size
+                progressBytes = 0L
+                status = ""
+            }
+            // قلم پوشهٔ خالی: صفربایت و هش خالی — بدون خواندن (URI پوشه قابل‌بازکردن نیست)
+            val isDirMarker = item.mime == DIRECTORY_MIME
+            val (sha, counted) = if (isDirMarker) {
+                Hashing.sha256Hex(ByteArray(0)) to 0L
+            } else {
+                sha256OfUri(context, item.uri) { done ->
+                    progressBytes = done
+                    if (item.size > 0) progressPercent = ((done * 100) / item.size).toInt().coerceIn(0, 100)
+                }
+            }
+            val size = if (isDirMarker) 0L else if (item.size > 0) item.size else counted
+            val mime = when {
+                item.mime.isNotBlank() && item.mime != "*/*" -> item.mime
+                else -> context.contentResolver.getType(item.uri) ?: "application/octet-stream"
+            }
+            val display = item.relativePath ?: Safety.sanitizeDisplayName(item.name)
+            val meta = FileItemMeta(
+                id = "f${index + 1}",
+                name = display,
+                sizeBytes = size,
+                sha256Hex = sha,
+                mime = mime
+            )
+            metas.add(meta)
+            val opener: () -> java.io.InputStream = if (isDirMarker) {
+                { java.io.ByteArrayInputStream(ByteArray(0)) }
+            } else {
+                {
+                    context.contentResolver.openInputStream(item.uri)
+                        ?: throw IllegalStateException("openInputStream failed")
+                }
+            }
+            openers[meta.id] = opener
+        }
+        return metas to openers
+    }
+
+    /** یافتهٔ #7 (گام ۱): هماهنگ‌سازی ارسال — هش در hashBasket، پیشنهاد از طریق transport. */
     fun startSend() {
         if (sending) return
         val items = selectedItems.toList()
@@ -2380,51 +2452,7 @@ private fun RasanaApp() {
         sending = true
         scope.launch(Dispatchers.IO) {
             try {
-                val metas = mutableListOf<FileItemMeta>()
-                val openers = mutableMapOf<String, () -> java.io.InputStream>()
-                items.forEachIndexed { index, item ->
-                    withContext(Dispatchers.Main) {
-                        sending = true
-                        transferActive = true
-                        phaseText = "آماده‌سازی ${faDigits((index + 1).toString())} از ${faDigits(items.size.toString())}: ${item.relativePath ?: item.name}"
-                        progressTotal = item.size
-                        progressBytes = 0L
-                        status = ""
-                    }
-                    // قلم پوشهٔ خالی: صفربایت و هش خالی — بدون خواندن (URI پوشه قابل‌بازکردن نیست)
-                    val isDirMarker = item.mime == DIRECTORY_MIME
-                    val (sha, counted) = if (isDirMarker) {
-                        Hashing.sha256Hex(ByteArray(0)) to 0L
-                    } else {
-                        sha256OfUri(context, item.uri) { done ->
-                            progressBytes = done
-                            if (item.size > 0) progressPercent = ((done * 100) / item.size).toInt().coerceIn(0, 100)
-                        }
-                    }
-                    val size = if (isDirMarker) 0L else if (item.size > 0) item.size else counted
-                    val mime = when {
-                        item.mime.isNotBlank() && item.mime != "*/*" -> item.mime
-                        else -> context.contentResolver.getType(item.uri) ?: "application/octet-stream"
-                    }
-                    val display = item.relativePath ?: Safety.sanitizeDisplayName(item.name)
-                    val meta = FileItemMeta(
-                        id = "f${index + 1}",
-                        name = display,
-                        sizeBytes = size,
-                        sha256Hex = sha,
-                        mime = mime
-                    )
-                    metas.add(meta)
-                    val opener: () -> java.io.InputStream = if (isDirMarker) {
-                        { java.io.ByteArrayInputStream(ByteArray(0)) }
-                    } else {
-                        {
-                            context.contentResolver.openInputStream(item.uri)
-                                ?: throw IllegalStateException("openInputStream failed")
-                        }
-                    }
-                    openers[meta.id] = opener
-                }
+                val (metas, openers) = hashBasket(items)
                 withContext(Dispatchers.Main) {
                     resetProgress()
                     phaseText = "پیشنهاد ارسال ${faDigits(metas.size.toString())} فایل فرستاده شد؛ منتظر تأیید گیرنده…"
