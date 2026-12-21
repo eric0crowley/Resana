@@ -1581,16 +1581,17 @@ private fun RasanaApp() {
     }
 
     LaunchedEffect(connectedId) {
-        if (connectedId != null) {
-            transport.stopDiscovery()
-            transport.stopAdvertising()
-            searching = false
-            if (qrRole == "scanner") {
-                val token = qrScannedToken
-                if (token != null) {
-                    delay(400)
-                    transport.sendAuthToken(connectedId!!, Hashing.sha256Hex(token))
-                }
+        val ep = connectedId ?: return@LaunchedEffect
+        transport.stopDiscovery()
+        transport.stopAdvertising()
+        searching = false
+        if (qrRole == "scanner") {
+            val token = qrScannedToken
+            if (token != null) {
+                delay(400)
+                // در این ۴۰۰ms ممکن است اتصال قطع شده باشد؛ ep ثبت‌شده ملاک است،
+                // نه خواندن دوبارهٔ state با !! (NPE مسابقه‌ای = کرش برنامه).
+                if (connectedId == ep) transport.sendAuthToken(ep, Hashing.sha256Hex(token))
             }
         }
     }

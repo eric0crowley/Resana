@@ -44,10 +44,12 @@ class TransferService : Service() {
         } else {
             startForeground(NOTIF_ID, notification)
         }
+        running = true
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        running = false
         runCatching { wakeLock?.release() }
         runCatching { wifiLock?.release() }
         wakeLock = null
@@ -110,6 +112,10 @@ class TransferService : Service() {
         private const val NOTIF_ID = 1001
         private const val ACTION_CANCEL = "com.resano.rasana.CANCEL_TRANSFER"
 
+        /** فقط تا زمانی که سرویس واقعاً foreground است (onCreate→onDestroy)؛ برای درِ بستهٔ updateProgress. */
+        @Volatile
+        private var running = false
+
         fun start(context: Context) {
             val intent = Intent(context, TransferService::class.java)
             if (Build.VERSION.SDK_INT >= 26) {
@@ -121,9 +127,17 @@ class TransferService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, TransferService::class.java))
+            // کمربند ایمنی در برابر اعلان یتیم: اگر سرویس از قبل مرده/در حال مرگ است،
+            // notify دیرهنگامِ بعدی (یا ماندهٔ قبلی) با همین شناسه لغو شود.
+            if (!running) runCatching {
+                context.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID)
+            }
         }
 
         fun updateProgress(context: Context, title: String, text: String, percent: Int = -1) {
+            // مسابقهٔ stop ← پاسخ پیشرفت: پست اعلان بعد از تخریب سرویس یک اعلان
+            // بدون مالک می‌سازد که تا ابد می‌ماند؛ فقط وقتی سرویس زنده است اجازهٔ نوشتن.
+            if (!running) return
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_rasana)
                 .setContentTitle(title)

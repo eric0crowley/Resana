@@ -65,7 +65,12 @@ object StagingJournal {
                 )
                 if (e.sessionId.isBlank() || e.fileId.isBlank() || e.relPath.isBlank()) null else e
             }
-        }.getOrDefault(emptyList())
+        }.getOrElse {
+            // فایل خراب (نوشتن ناتمامِ نسخه‌های قدیمی/دخالت خارجی): قرنطینه تا add بعدی
+            // دادهٔ سالم را جایگزینِ بی‌صدا نکند و محتوا برای بازیابی دستی بماند.
+            runCatching { f.renameTo(File(f.parentFile, f.name + ".corrupt")) }
+            emptyList()
+        }
     }
 
     fun add(context: Context, e: Entry) = synchronized(lock) {
@@ -96,7 +101,18 @@ object StagingJournal {
         val keep = cur.filter { e ->
             val expired = nowMs - e.savedAtMs > maxAgeMs && e.sessionId !in activeSessionIds
             if (expired) {
-                runCatching { Staging.pathFor(context, e.sessionId, e.fileId, e.relPath, createDirs = false).delete() }
+                runCatching {
+                    val target = Staging.pathFor(context, e.sessionId, e.fileId, e.relPath, createDirs = false)
+                    target.delete()
+                    // پوشه‌های خالیِ باقی‌مانده (item/session) را هم بالا بکش —
+                    // وگرنه هر prune یک درخت خالی بی‌جا می‌گذارد.
+                    val root = File(context.filesDir, "staging")
+                    var p = target.parentFile
+                    while (p != null && p != root && p.startsWith(root) && p.list()?.isEmpty() == true) {
+                        p.delete()
+                        p = p.parentFile
+                    }
+                }
                 removed++
                 false
             } else true
@@ -119,6 +135,19 @@ object StagingJournal {
                 put("display", e.stagedName)
             })
         }
-        runCatching { journalFile(context).writeText(arr.toString()) }
+        // نوشتن اتمی: ابتدا tmp، بعد rename روی همان فایل‌سیستم — خواننده در هر لحظه
+        // نسخهٔ کامل می‌بیند؛ مرگ برنامه وسط نوشتن دیگر نمی‌تواند کل دفترچه را بسوزاند
+        // (دفترچه‌ای که دلیل وجودی‌اش بقا پس از مرگ فرایند است باید خودش مقاوم باشد).
+        val f = journalFile(context)
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        val done = runCatching {
+            tmp.writeText(arr.toString())
+            if (!tmp.renameTo(f)) {
+                // rename ممکن نشد (کمیاب) — جایگزینی مستقیم آخرین راه است
+                f.writeText(arr.toString())
+                tmp.delete()
+            }
+        }.isSuccess
+        if (!done) runCatching { tmp.delete() }
     }
 }
